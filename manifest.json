@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "tag": "v1.4.0",
+  "bridgeVersion": "1.4.0",
+  "bridgeTarballName": "relay-bridge.tar.gz",
+  "bridgeTarballSha256": "00aaa5577905ee9943f34bc6f50dce6875aa3b5226ea45962e6da535bfcd5aa5",
+  "apkVersionCode": 7,
+  "apkVersionName": "1.4.0",
+  "apkFilename": "Relay.apk",
+  "apkSha256": "6efa094d19e704bce30a82ef01b6f23ad42fab9094c434764b1ab3eb3bf8018f",
+  "releaseNotes": "v1.4.0: Works anywhere automatically — Mac auto-detects & configures Tailscale HTTPS/direct endpoints + prevents AC idle sleep; Pixel saves all endpoints, auto-upgrades from LAN IPs, fails over seamlessly across Wi-Fi/5G, and adds a 1-tap Change Bridge URL switcher.",
+  "publishedAt": "2026-12-31T09:09:29Z"
+}
