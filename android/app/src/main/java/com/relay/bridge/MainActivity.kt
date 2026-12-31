@@ -103,7 +103,7 @@ class MainActivity : ComponentActivity() {
                                 onSelectFilter = { viewModel.setFilter(it) },
                                 onSearchChange = { viewModel.setSearchQuery(it) },
                                 onRefresh = { viewModel.refreshChats() },
-                                onInstallUpdate = { viewModel.downloadAndInstallUpdate(this@MainActivity) },
+                                onInstallUpdate = { viewModel.downloadAndInstallUpdate() },
                                 onOpenNewMessage = { showNewMessage = true },
                                 onOpenSettings = { showSettings = true },
                             )
@@ -138,7 +138,7 @@ class MainActivity : ComponentActivity() {
                         onDismiss = { showSettings = false },
                         onLoadDiagnostics = { viewModel.loadDiagnostics() },
                         onCheckUpdates = { viewModel.checkForUpdatesNow() },
-                        onInstallUpdate = { viewModel.downloadAndInstallUpdate(this@MainActivity) },
+                        onInstallUpdate = { viewModel.downloadAndInstallUpdate() },
                         onToggleBackgroundSync = { viewModel.setBackgroundSyncEnabled(it) },
                         onSendTestNotification = { viewModel.sendTestNotification() },
                         onSelectTheme = { viewModel.setThemeMode(it) },
@@ -160,7 +160,7 @@ class MainActivity : ComponentActivity() {
         if (RelayApp.instance.preferences.isPaired) {
             RelaySyncService.start(this)
             viewModel.refreshChats(silent = true)
-            viewModel.resumePendingInstallIfReady(this)
+            viewModel.resumePendingInstallIfReady()
             if (viewModel.uiState.value.activeChatGuid != null) {
                 viewModel.refreshActiveMessages(silent = true, markRead = true)
             }

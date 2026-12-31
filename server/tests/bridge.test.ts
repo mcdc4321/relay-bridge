@@ -190,6 +190,17 @@ test('End-to-end HTTP API, auth cookie, Range attachments, WebSockets, and two-w
       'Filtered spam chat should appear under scope=filtered'
     );
 
+    // 3c. Non-numeric limit/offset/beforeRowId query params degrade gracefully (HTTP 200, not 500)
+    const badParamsChatsRes = await fetch(`${baseUrl}/api/chats?limit=abc&offset=xyz`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(badParamsChatsRes.status, 200);
+    const badParamsMsgsRes = await fetch(
+      `${baseUrl}/api/chats/${encodeURIComponent(sarahChat.guid)}/messages?limit=abc&beforeRowId=nope`,
+      { headers: { Cookie: cookieHeader } }
+    );
+    assert.equal(badParamsMsgsRes.status, 200);
+
     // 4. Fetch messages for Sarah -> verify attributedBody-only >150B text, reaction, and attachment
     const msgsRes = await fetch(
       `${baseUrl}/api/chats/${encodeURIComponent(sarahChat.guid)}/messages`,

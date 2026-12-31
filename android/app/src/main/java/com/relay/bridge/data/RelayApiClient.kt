@@ -282,7 +282,21 @@ class RelayApiClient(private val store: PreferencesStore) {
     suspend fun checkForUpdates(): AppUpdateInfo {
         val body = "{}".toRequestBody("application/json; charset=utf-8".toMediaType())
         val req = buildRequest("/api/app-update/check").post(body).build()
-        return RelayJsonParser.parseUpdateInfo(executeJson(req))
+        val updateClient = httpClient.newBuilder()
+            .readTimeout(90, TimeUnit.SECONDS)
+            .build()
+        return withContext(Dispatchers.IO) {
+            updateClient.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                val json = runCatching { JSONObject(bodyStr) }.getOrNull()
+                if (!resp.isSuccessful) {
+                    val errMsg = json?.optString("error")?.takeIf { it.isNotBlank() }
+                        ?: "Server error (HTTP ${resp.code})"
+                    throw IOException(errMsg)
+                }
+                RelayJsonParser.parseUpdateInfo(json ?: JSONObject())
+            }
+        }
     }
 
     suspend fun downloadUpdateApk(
@@ -345,17 +359,13 @@ class RelayApiClient(private val store: PreferencesStore) {
     }
 
     fun openWebSocket(listener: WebSocketListener): WebSocket? {
-        val base = store.serverUrl
+        val base = PreferencesStore.normalizeServerUrl(store.serverUrl)
         val token = store.authToken
         if (base.isBlank() || token.isBlank()) return null
 
-        val wsUrl = when {
-            base.startsWith("https://", ignoreCase = true) ->
-                "wss://${base.removePrefix("https://").removePrefix("HTTPS://")}/ws"
-            base.startsWith("http://", ignoreCase = true) ->
-                "ws://${base.removePrefix("http://").removePrefix("HTTP://")}/ws"
-            else -> "wss://$base/ws"
-        }
+        val hostPart = base.replace(WS_SCHEME_REGEX, "")
+        val scheme = if (base.startsWith("http://", ignoreCase = true)) "ws" else "wss"
+        val wsUrl = "$scheme://$hostPart/ws"
 
         val req = Request.Builder()
             .url(wsUrl)
@@ -363,5 +373,9 @@ class RelayApiClient(private val store: PreferencesStore) {
             .build()
 
         return httpClient.newWebSocket(req, listener)
+    }
+
+    companion object {
+        private val WS_SCHEME_REGEX = Regex("^https?://", RegexOption.IGNORE_CASE)
     }
 }

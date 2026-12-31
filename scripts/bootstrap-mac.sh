@@ -33,20 +33,24 @@ echo "==> Checking latest Relay release from github.com/${REPO}..."
 MANIFEST_FILE="${TMP_DIR}/manifest.json"
 curl -fsSL \
   -H "Cache-Control: no-cache" \
-  "${BASE_URL}/manifest.json" \
+  "${BASE_URL}/manifest.json?cb=$(date +%s)" \
   -o "$MANIFEST_FILE"
 
 eval "$("$NODE_BIN" -e '
   const fs = require("fs");
   const base = process.argv[1];
   const m = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+  const sq = (s) => "\x27" + String(s).replace(/\x27/g, "\x27\\\x27\x27") + "\x27";
   const tarName = m.bridgeTarballName || "relay-bridge.tar.gz";
   const apkName = m.apkFilename || "Relay.apk";
-  console.log("BRIDGE_VERSION=" + JSON.stringify(m.bridgeVersion || "1.3.0"));
-  console.log("TAR_URL=" + JSON.stringify(m.bridgeTarballUrl || (base + "/" + tarName)));
-  console.log("TAR_SHA256=" + JSON.stringify((m.bridgeTarballSha256 || "").toLowerCase()));
-  console.log("APK_URL=" + JSON.stringify(m.apkUrl || (base + "/" + apkName)));
-  console.log("APK_SHA256=" + JSON.stringify((m.apkSha256 || "").toLowerCase()));
+  const tarSha = (m.bridgeTarballSha256 || "").toLowerCase();
+  const apkSha = (m.apkSha256 || "").toLowerCase();
+  const bust = (u, sha) => (sha && !u.includes("?") ? `${u}?sha=${sha.slice(0, 12)}` : u);
+  console.log("BRIDGE_VERSION=" + sq(m.bridgeVersion || "1.3.2"));
+  console.log("TAR_URL=" + sq(bust(m.bridgeTarballUrl || (base + "/" + tarName), tarSha)));
+  console.log("TAR_SHA256=" + sq(tarSha));
+  console.log("APK_URL=" + sq(bust(m.apkUrl || (base + "/" + apkName), apkSha)));
+  console.log("APK_SHA256=" + sq(apkSha));
 ' "$BASE_URL" "$MANIFEST_FILE")"
 
 echo "==> Downloading Relay Bridge v${BRIDGE_VERSION}..."

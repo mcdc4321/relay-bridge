@@ -1,7 +1,6 @@
 package com.relay.bridge.ui
 
 import android.app.Application
-import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
@@ -29,6 +28,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
 
 data class RelayUiState(
@@ -53,6 +53,7 @@ data class RelayUiState(
     val optimisticMessages: List<MessageItem> = emptyList(),
     val hasMoreMessages: Boolean = false,
     val isLoadingMessages: Boolean = false,
+    val isLoadingOlderMessages: Boolean = false,
     val isSending: Boolean = false,
     val replyingTo: MessageItem? = null,
     val diagnostics: BridgeDiagnostics? = null,
@@ -316,6 +317,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 localForceUnread = state.localForceUnread - chatGuid,
                 messages = if (state.activeChatGuid == chatGuid) state.messages else emptyList(),
                 isLoadingMessages = true,
+                isLoadingOlderMessages = false,
                 replyingTo = null,
                 searchQuery = "",
                 searchResults = emptyList(),
@@ -327,7 +329,13 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     fun closeChat() {
         RelayEventBus.foregroundChatGuid = null
         _uiState.update {
-            it.copy(activeChatGuid = null, activeChat = null, messages = emptyList(), replyingTo = null)
+            it.copy(
+                activeChatGuid = null,
+                activeChat = null,
+                messages = emptyList(),
+                isLoadingOlderMessages = false,
+                replyingTo = null,
+            )
         }
         refreshChats(silent = true)
     }
@@ -501,19 +509,30 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadOlderMessages() {
-        val guid = _uiState.value.activeChatGuid ?: return
-        val oldestId = _uiState.value.messages.firstOrNull()?.rowId ?: return
+        val state = _uiState.value
+        val guid = state.activeChatGuid ?: return
+        if (state.isLoadingOlderMessages) return
+        val oldestId = state.messages.firstOrNull()?.rowId ?: return
+        _uiState.update { it.copy(isLoadingOlderMessages = true) }
         viewModelScope.launch {
             try {
                 val page = api.getMessages(guid, limit = 60, beforeRowId = oldestId)
                 _uiState.update {
-                    if (it.activeChatGuid != guid) it
-                    else it.copy(
-                        messages = page.messages + it.messages,
-                        hasMoreMessages = page.hasMore,
-                    )
+                    if (it.activeChatGuid != guid) {
+                        it.copy(isLoadingOlderMessages = false)
+                    } else {
+                        it.copy(
+                            messages = (page.messages + it.messages).distinctBy { m -> m.rowId },
+                            hasMoreMessages = page.hasMore,
+                            isLoadingOlderMessages = false,
+                        )
+                    }
                 }
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(isLoadingOlderMessages = false) }
+                throw e
             } catch (e: Exception) {
+                _uiState.update { it.copy(isLoadingOlderMessages = false) }
                 showToast(e.message ?: "Failed to load older messages")
             }
         }
@@ -535,7 +554,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val service = _uiState.value.activeChat?.service ?: "iMessage"
-        val optimisticGuid = "opt-${System.currentTimeMillis()}"
+        val optimisticGuid = "opt-${System.nanoTime()}"
         val optimistic = MessageItem(
             rowId = Long.MAX_VALUE,
             guid = optimisticGuid,
@@ -679,12 +698,11 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun downloadAndInstallUpdate(context: Context) {
+    fun downloadAndInstallUpdate() {
         val info = _uiState.value.updateInfo ?: return
         if (_uiState.value.isDownloadingUpdate) return
 
-        val updatesDir = File(context.cacheDir, "updates")
-        updatesDir.listFiles()?.forEach { old -> if (old.isFile) old.delete() }
+        val updatesDir = File(app.cacheDir, "updates")
         val apkFile = File(updatesDir, "Relay-${info.apkVersionName}.apk")
         _uiState.update {
             it.copy(
@@ -695,6 +713,9 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             try {
+                withContext(Dispatchers.IO) {
+                    updatesDir.listFiles()?.forEach { old -> if (old.isFile) old.delete() }
+                }
                 api.downloadUpdateApk(
                     destFile = apkFile,
                     expectedSha256 = info.apkSha256,
@@ -709,11 +730,15 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                         pendingInstallApkPath = apkFile.absolutePath,
                     )
                 }
-                val launched = ApkInstaller.installApk(context, apkFile)
-                if (launched) {
-                    _uiState.update { it.copy(pendingInstallApkPath = null) }
+                if (RelayEventBus.isAppInForeground) {
+                    val launched = runCatching { ApkInstaller.installApk(app, apkFile) }.getOrDefault(false)
+                    if (launched) {
+                        _uiState.update { it.copy(pendingInstallApkPath = null) }
+                    } else {
+                        showToast("Allow 'Install unknown apps' for Relay, then come back to finish updating")
+                    }
                 } else {
-                    showToast("Allow 'Install unknown apps' for Relay, then come back to finish updating")
+                    showToast("Update downloaded — reopen Relay to finish installing")
                 }
             } catch (e: Exception) {
                 _uiState.update {
@@ -727,16 +752,16 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun resumePendingInstallIfReady(context: Context) {
+    fun resumePendingInstallIfReady() {
         val path = _uiState.value.pendingInstallApkPath ?: return
         val file = File(path)
         if (!file.exists()) {
             _uiState.update { it.copy(pendingInstallApkPath = null) }
             return
         }
-        if (ApkInstaller.canInstallApks(context)) {
+        if (ApkInstaller.canInstallApks(app)) {
             _uiState.update { it.copy(pendingInstallApkPath = null) }
-            ApkInstaller.installApk(context, file)
+            runCatching { ApkInstaller.installApk(app, file) }
         }
     }
 
@@ -756,22 +781,46 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun readUriBytes(uri: Uri): Triple<String, String, ByteArray> =
         withContext(Dispatchers.IO) {
+            val maxBytes = 25 * 1024 * 1024
             val resolver = app.contentResolver
             val mimeType = resolver.getType(uri) ?: "image/jpeg"
             var filename = "pixel-photo.jpg"
-            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            resolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null,
+            )?.use { c ->
                 if (c.moveToFirst()) {
-                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) {
-                        c.getString(idx)?.takeIf { it.isNotBlank() }?.let { filename = it }
+                    val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0) {
+                        c.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { filename = it }
+                    }
+                    val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !c.isNull(sizeIdx)) {
+                        val reportedSize = c.getLong(sizeIdx)
+                        if (reportedSize > maxBytes) {
+                            throw IllegalStateException("Attachment exceeds 25 MB limit")
+                        }
                     }
                 }
             }
-            val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: throw IllegalStateException("Could not read selected file")
-            if (bytes.size > 25 * 1024 * 1024) {
-                throw IllegalStateException("Attachment exceeds 25 MB limit")
-            }
+            val bytes = resolver.openInputStream(uri)?.use { input ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(32 * 1024)
+                var total = 0
+                while (true) {
+                    val read = input.read(buf)
+                    if (read == -1) break
+                    total += read
+                    if (total > maxBytes) {
+                        throw IllegalStateException("Attachment exceeds 25 MB limit")
+                    }
+                    out.write(buf, 0, read)
+                }
+                out.toByteArray()
+            } ?: throw IllegalStateException("Could not read selected file")
             Triple(filename, mimeType, bytes)
         }
 }

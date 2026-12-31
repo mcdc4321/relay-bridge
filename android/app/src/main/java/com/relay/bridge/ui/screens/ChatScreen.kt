@@ -167,12 +167,13 @@ fun ChatScreen(
     }
 
     val listState = rememberLazyListState()
-    val newestMessageGuid = combinedMessages.lastOrNull()?.guid
+    val newestMessageKey = combinedMessages.lastOrNull()?.let { "${it.guid}:${it.rowId}" }
     var lastScrolledChatGuid by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(state.activeChatGuid, newestMessageGuid) {
+    LaunchedEffect(state.activeChatGuid, newestMessageKey) {
         if (combinedMessages.isNotEmpty()) {
-            val targetIdx = combinedMessages.lastIndex
+            val headerOffset = if (state.hasMoreMessages) 1 else 0
+            val targetIdx = combinedMessages.lastIndex + headerOffset
             if (lastScrolledChatGuid != state.activeChatGuid) {
                 lastScrolledChatGuid = state.activeChatGuid
                 listState.scrollToItem(targetIdx)
@@ -412,8 +413,22 @@ fun ChatScreen(
                                     .padding(bottom = 10.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                TextButton(onClick = onLoadOlder) {
-                                    Text("Load earlier messages", color = colors.imessageTint)
+                                TextButton(
+                                    onClick = onLoadOlder,
+                                    enabled = !state.isLoadingOlderMessages,
+                                ) {
+                                    Text(
+                                        text = if (state.isLoadingOlderMessages) {
+                                            "Loading earlier…"
+                                        } else {
+                                            "Load earlier messages"
+                                        },
+                                        color = if (state.isLoadingOlderMessages) {
+                                            colors.textMuted
+                                        } else {
+                                            colors.imessageTint
+                                        },
+                                    )
                                 }
                             }
                         }
@@ -421,7 +436,7 @@ fun ChatScreen(
 
                     itemsIndexed(
                         items = combinedMessages,
-                        key = { idx, item -> "${item.guid}-${item.rowId}-$idx" }
+                        key = { _, item -> "${item.guid}:${item.rowId}" }
                     ) { index, msg ->
                         val prev = combinedMessages.getOrNull(index - 1)
                         val showDivider = prev == null || (msg.date - prev.date) > 20 * 60 * 1000L

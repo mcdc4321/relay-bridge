@@ -146,6 +146,18 @@ function pipeFileStream(
   stream.pipe(res);
 }
 
+function parseIntParam(
+  raw: string | null,
+  fallback: number,
+  min: number,
+  max: number
+): number {
+  if (raw === null || raw.trim() === '') return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
+}
+
 interface AliveWebSocket extends WebSocket {
   isAlive?: boolean;
 }
@@ -179,7 +191,13 @@ export class RelayBridgeServer {
 
   private setupWebSockets(): void {
     this.httpServer.on('upgrade', (req, socket, head) => {
-      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+      let url: URL;
+      try {
+        url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+      } catch {
+        socket.destroy();
+        return;
+      }
       if (url.pathname !== '/ws') {
         socket.destroy();
         return;
@@ -210,7 +228,7 @@ export class RelayBridgeServer {
         type: 'connected',
         mode: this.opts.mode,
         serverTime: Date.now(),
-        bridgeVersion: this.opts.bridgeVersion ?? '1.3.0',
+        bridgeVersion: this.opts.bridgeVersion ?? '1.3.2',
       };
       ws.send(JSON.stringify(hello));
 
@@ -435,8 +453,8 @@ export class RelayBridgeServer {
         });
         return;
       }
-      const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') ?? 60)));
-      const offset = Math.max(0, Number(url.searchParams.get('offset') ?? 0));
+      const limit = parseIntParam(url.searchParams.get('limit'), 60, 1, 200);
+      const offset = parseIntParam(url.searchParams.get('offset'), 0, 0, 100_000);
       const service = url.searchParams.get('service') ?? 'all';
       const rawScope = url.searchParams.get('scope');
       const scope: 'inbox' | 'filtered' | 'all' =
@@ -458,9 +476,14 @@ export class RelayBridgeServer {
     const chatMessagesMatch = pathname.match(/^\/api\/chats\/([^/]+)\/messages$/);
     if (chatMessagesMatch && method === 'GET') {
       const chatGuid = decodeURIComponent(chatMessagesMatch[1]);
-      const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') ?? 60)));
+      const limit = parseIntParam(url.searchParams.get('limit'), 60, 1, 200);
       const beforeParam = url.searchParams.get('beforeRowId');
-      const beforeRowId = beforeParam ? Number(beforeParam) : undefined;
+      const parsedBefore =
+        beforeParam !== null && beforeParam.trim() !== '' ? Number(beforeParam) : undefined;
+      const beforeRowId =
+        parsedBefore !== undefined && Number.isFinite(parsedBefore) && parsedBefore > 0
+          ? Math.floor(parsedBefore)
+          : undefined;
       const result = this.opts.chatDb.getMessages(chatGuid, limit, beforeRowId);
       if (!result) {
         sendJson(res, 404, { error: 'Conversation not found' });
@@ -715,7 +738,7 @@ export class RelayBridgeServer {
       const contactStats = this.opts.contacts.getStats();
       const diagnostics: BridgeDiagnostics = {
         mode: this.opts.mode,
-        bridgeVersion: this.opts.bridgeVersion ?? '1.3.0',
+        bridgeVersion: this.opts.bridgeVersion ?? '1.3.2',
         autoUpdateEnabled: this.opts.configStore.get().autoUpdateEnabled,
         platform: process.platform,
         nodeVersion: process.version,
@@ -739,8 +762,8 @@ export class RelayBridgeServer {
       if (!this.opts.updater) {
         const cfg = this.opts.configStore.get();
         sendJson(res, 200, {
-          bridgeVersion: this.opts.bridgeVersion ?? '1.3.0',
-          latestBridgeVersion: this.opts.bridgeVersion ?? '1.3.0',
+          bridgeVersion: this.opts.bridgeVersion ?? '1.3.2',
+          latestBridgeVersion: this.opts.bridgeVersion ?? '1.3.2',
           bridgeUpdateAvailable: false,
           bridgeUpdating: false,
           autoUpdateEnabled: cfg.autoUpdateEnabled,
@@ -761,7 +784,10 @@ export class RelayBridgeServer {
         sendJson(res, 503, { error: 'Auto-updater is not configured on this bridge' });
         return;
       }
-      const status = await this.opts.updater.checkNow({ applyBridgeUpdate: true });
+      const status = await this.opts.updater.checkNow({
+        applyBridgeUpdate: true,
+        forceRefresh: true,
+      });
       sendJson(res, 200, status);
       return;
     }

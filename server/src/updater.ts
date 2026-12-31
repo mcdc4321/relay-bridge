@@ -274,11 +274,17 @@ export class AutoUpdater {
     };
   }
 
-  public async checkNow(options?: { applyBridgeUpdate?: boolean }): Promise<AppUpdateStatus> {
+  public async checkNow(options?: {
+    applyBridgeUpdate?: boolean;
+    forceRefresh?: boolean;
+  }): Promise<AppUpdateStatus> {
     if (this.inFlightCheck) {
       return this.inFlightCheck;
     }
-    const run = this.performCheck(options?.applyBridgeUpdate ?? true).finally(() => {
+    const run = this.performCheck(
+      options?.applyBridgeUpdate ?? true,
+      options?.forceRefresh ?? false
+    ).finally(() => {
       this.inFlightCheck = null;
     });
     this.inFlightCheck = run;
@@ -319,20 +325,27 @@ export class AutoUpdater {
     }
   }
 
-  private async performCheck(applyBridgeUpdate: boolean): Promise<AppUpdateStatus> {
+  private async performCheck(
+    applyBridgeUpdate: boolean,
+    forceRefresh: boolean
+  ): Promise<AppUpdateStatus> {
     this.lastCheckedAt = Date.now();
     try {
-      const manifestUrl = this.getManifestUrl();
+      const baseManifestUrl = this.getManifestUrl();
+      const requestUrl =
+        forceRefresh && !this.opts.releaseApiUrlOverride
+          ? `${baseManifestUrl}${baseManifestUrl.includes('?') ? '&' : '?'}cb=${Date.now()}`
+          : baseManifestUrl;
       const headers: Record<string, string> = {
         'User-Agent': `RelayBridge/${this.opts.currentBridgeVersion}`,
         Accept: 'application/json',
         'Cache-Control': 'no-cache',
       };
-      if (this.cachedEtag && this.cachedManifest && fs.existsSync(this.apkPath)) {
+      if (!forceRefresh && this.cachedEtag && this.cachedManifest && fs.existsSync(this.apkPath)) {
         headers['If-None-Match'] = this.cachedEtag;
       }
 
-      const feedRes = await fetch(manifestUrl, {
+      const feedRes = await fetch(requestUrl, {
         headers,
         redirect: 'follow',
         signal: AbortSignal.timeout(20_000),
@@ -378,19 +391,33 @@ export class AutoUpdater {
       } else {
         // Direct manifest.json hosted on releases branch (zero API rate limits)
         manifest = payload as unknown as ReleaseManifest;
-        const baseDirUrl = manifestUrl.slice(0, manifestUrl.lastIndexOf('/') + 1);
         const explicitApkUrl =
           typeof payload.apkUrl === 'string' && payload.apkUrl.trim() ? payload.apkUrl.trim() : null;
         const explicitTarUrl =
           typeof payload.bridgeTarballUrl === 'string' && payload.bridgeTarballUrl.trim()
             ? payload.bridgeTarballUrl.trim()
             : null;
-        apkDownloadUrl =
+        const withShaBust = (rawUrl: string, sha?: string): string => {
+          if (this.opts.releaseApiUrlOverride || !sha) return rawUrl;
+          const u = new URL(rawUrl);
+          if (!u.searchParams.has('sha')) {
+            u.searchParams.set('sha', sha.trim().toLowerCase().slice(0, 12));
+          }
+          return u.toString();
+        };
+        apkDownloadUrl = withShaBust(
           explicitApkUrl ??
-          `${baseDirUrl}${encodeURIComponent(manifest.apkFilename || 'Relay.apk')}`;
-        tarDownloadUrl =
+            new URL(encodeURIComponent(manifest.apkFilename || 'Relay.apk'), baseManifestUrl).toString(),
+          manifest.apkSha256
+        );
+        tarDownloadUrl = withShaBust(
           explicitTarUrl ??
-          `${baseDirUrl}${encodeURIComponent(manifest.bridgeTarballName || 'relay-bridge.tar.gz')}`;
+            new URL(
+              encodeURIComponent(manifest.bridgeTarballName || 'relay-bridge.tar.gz'),
+              baseManifestUrl
+            ).toString(),
+          manifest.bridgeTarballSha256
+        );
       }
 
       if (!manifest.bridgeVersion || !manifest.apkVersionName || !manifest.apkVersionCode) {

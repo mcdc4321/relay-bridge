@@ -27,11 +27,11 @@ import okhttp3.WebSocketListener
 
 class RelaySyncService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val wsLock = Any()
     private var activeWebSocket: WebSocket? = null
     private var reconnectJob: Job? = null
     private var retryDelayMs = 2_000L
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
-
     private var isConnecting = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -55,7 +55,10 @@ class RelaySyncService : Service() {
         }
 
         // Keep existing healthy WebSocket alive instead of reconnecting on every Activity.onResume
-        if (activeWebSocket == null && !isConnecting) {
+        val shouldConnect = synchronized(wsLock) {
+            activeWebSocket == null && !isConnecting
+        }
+        if (shouldConnect) {
             connectNow()
         }
         return START_STICKY
@@ -63,10 +66,15 @@ class RelaySyncService : Service() {
 
     override fun onDestroy() {
         unregisterNetworkWatcher()
-        reconnectJob?.cancel()
-        activeWebSocket?.close(1000, "Service stopped")
-        activeWebSocket = null
-        isConnecting = false
+        val socketToClose: WebSocket?
+        synchronized(wsLock) {
+            reconnectJob?.cancel()
+            reconnectJob = null
+            socketToClose = activeWebSocket
+            activeWebSocket = null
+            isConnecting = false
+        }
+        socketToClose?.close(1000, "Service stopped")
         RelayEventBus.setConnectionState(false)
         serviceScope.cancel()
         super.onDestroy()
@@ -98,96 +106,138 @@ class RelaySyncService : Service() {
     }
 
     private fun connectNow() {
-        reconnectJob?.cancel()
-        activeWebSocket?.cancel()
-        activeWebSocket = null
-
         val app = RelayApp.instance
         if (!app.preferences.isPaired) {
-            isConnecting = false
+            val prevSocket = synchronized(wsLock) {
+                reconnectJob?.cancel()
+                reconnectJob = null
+                val s = activeWebSocket
+                activeWebSocket = null
+                isConnecting = false
+                s
+            }
+            prevSocket?.cancel()
             stopSelf()
             return
         }
 
-        isConnecting = true
+        val prevSocket: WebSocket?
+        synchronized(wsLock) {
+            reconnectJob?.cancel()
+            reconnectJob = null
+            prevSocket = activeWebSocket
+            activeWebSocket = null
+            isConnecting = true
 
-        activeWebSocket = app.apiClient.openWebSocket(object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                isConnecting = false
-                retryDelayMs = 2_000L
-                RelayEventBus.setConnectionState(true, null)
-                updateStatusNotification(true)
-            }
+            val newSocket = app.apiClient.openWebSocket(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    val isCurrent = synchronized(wsLock) {
+                        if (activeWebSocket !== webSocket) {
+                            false
+                        } else {
+                            isConnecting = false
+                            retryDelayMs = 2_000L
+                            true
+                        }
+                    }
+                    if (isCurrent) {
+                        RelayEventBus.setConnectionState(true, null)
+                        updateStatusNotification(true)
+                    } else {
+                        webSocket.close(1000, "Superseded")
+                    }
+                }
 
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                val event = RelayJsonParser.parseWsEvent(text) ?: return
-                RelayEventBus.emit(event)
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val isCurrent = synchronized(wsLock) { activeWebSocket === webSocket }
+                    if (!isCurrent) return
+                    val event = RelayJsonParser.parseWsEvent(text) ?: return
+                    RelayEventBus.emit(event)
 
-                when (event) {
-                    is RelayWsEvent.NewMessages -> {
-                        for (msg in event.messages) {
-                            if (msg.isFromMe) {
-                                // Replied from iPhone or Mac -> clear Pixel notification for this thread
-                                NotificationHelper.cancelChatNotification(this@RelaySyncService, msg.chatGuid)
-                            } else {
-                                val viewingThisChat =
-                                    RelayEventBus.isAppInForeground &&
-                                        RelayEventBus.foregroundChatGuid == msg.chatGuid
-                                if (!viewingThisChat) {
-                                    NotificationHelper.showIncomingMessageNotification(
-                                        context = this@RelaySyncService,
-                                        message = msg,
-                                        conversationTitle = msg.senderName
-                                    )
+                    when (event) {
+                        is RelayWsEvent.NewMessages -> {
+                            for (msg in event.messages) {
+                                if (msg.isFromMe) {
+                                    // Replied from iPhone or Mac -> clear Pixel notification for this thread
+                                    NotificationHelper.cancelChatNotification(this@RelaySyncService, msg.chatGuid)
+                                } else {
+                                    val viewingThisChat =
+                                        RelayEventBus.isAppInForeground &&
+                                            RelayEventBus.foregroundChatGuid == msg.chatGuid
+                                    if (!viewingThisChat) {
+                                        NotificationHelper.showIncomingMessageNotification(
+                                            context = this@RelaySyncService,
+                                            message = msg,
+                                            conversationTitle = msg.senderName
+                                        )
+                                    }
                                 }
                             }
                         }
+                        is RelayWsEvent.ReadStateUpdated -> {
+                            for (guid in event.clearedChatGuids) {
+                                NotificationHelper.cancelChatNotification(this@RelaySyncService, guid)
+                            }
+                        }
+                        else -> Unit
                     }
-                    is RelayWsEvent.ReadStateUpdated -> {
-                        for (guid in event.clearedChatGuids) {
-                            NotificationHelper.cancelChatNotification(this@RelaySyncService, guid)
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    val wasCurrent = synchronized(wsLock) {
+                        if (activeWebSocket === webSocket) {
+                            activeWebSocket = null
+                            isConnecting = false
+                            true
+                        } else {
+                            false
                         }
                     }
-                    else -> Unit
+                    if (wasCurrent) {
+                        RelayEventBus.setConnectionState(false, reason.ifBlank { null })
+                        updateStatusNotification(false)
+                        scheduleReconnect()
+                    }
                 }
-            }
 
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(1000, null)
-            }
-
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (activeWebSocket === webSocket) {
-                    activeWebSocket = null
-                    isConnecting = false
-                    RelayEventBus.setConnectionState(false, reason.ifBlank { null })
-                    updateStatusNotification(false)
-                    scheduleReconnect()
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    val wasCurrent = synchronized(wsLock) {
+                        if (activeWebSocket === webSocket) {
+                            activeWebSocket = null
+                            isConnecting = false
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (wasCurrent) {
+                        RelayEventBus.setConnectionState(false, t.message)
+                        updateStatusNotification(false)
+                        scheduleReconnect()
+                    }
                 }
+            })
+            activeWebSocket = newSocket
+            if (newSocket == null) {
+                isConnecting = false
             }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (activeWebSocket === webSocket) {
-                    activeWebSocket = null
-                    isConnecting = false
-                    RelayEventBus.setConnectionState(false, t.message)
-                    updateStatusNotification(false)
-                    scheduleReconnect()
-                }
-            }
-        })
-        if (activeWebSocket == null) {
-            isConnecting = false
         }
+        prevSocket?.cancel()
     }
 
     private fun scheduleReconnect() {
-        reconnectJob?.cancel()
-        val delayMs = retryDelayMs
-        retryDelayMs = (retryDelayMs * 1.7).toLong().coerceAtMost(30_000L)
-        reconnectJob = serviceScope.launch {
-            delay(delayMs)
-            connectNow()
+        synchronized(wsLock) {
+            reconnectJob?.cancel()
+            val delayMs = retryDelayMs
+            retryDelayMs = (retryDelayMs * 1.7).toLong().coerceAtMost(30_000L)
+            reconnectJob = serviceScope.launch {
+                delay(delayMs)
+                connectNow()
+            }
         }
     }
 
@@ -195,8 +245,15 @@ class RelaySyncService : Service() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                if (!RelayEventBus.isLiveConnected.value) {
-                    retryDelayMs = 2_000L
+                val shouldReconnect = synchronized(wsLock) {
+                    if (activeWebSocket == null && !isConnecting && !RelayEventBus.isLiveConnected.value) {
+                        retryDelayMs = 2_000L
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldReconnect) {
                     connectNow()
                 }
             }
