@@ -285,11 +285,11 @@ export class AutoUpdater {
     return run;
   }
 
-  private getReleaseApiUrl(): string {
+  private getManifestUrl(): string {
     if (this.opts.releaseApiUrlOverride) return this.opts.releaseApiUrlOverride;
     const cfg = this.opts.configStore.get();
     const repo = process.env.RELAY_UPDATE_REPO?.trim() || cfg.updateRepo || DEFAULT_UPDATE_REPO;
-    return `https://api.github.com/repos/${repo}/releases/latest`;
+    return `https://raw.githubusercontent.com/${repo}/releases/manifest.json`;
   }
 
   private async downloadToFile(url: string, destPath: string): Promise<void> {
@@ -322,50 +322,77 @@ export class AutoUpdater {
   private async performCheck(applyBridgeUpdate: boolean): Promise<AppUpdateStatus> {
     this.lastCheckedAt = Date.now();
     try {
+      const manifestUrl = this.getManifestUrl();
       const headers: Record<string, string> = {
         'User-Agent': `RelayBridge/${this.opts.currentBridgeVersion}`,
-        Accept: 'application/vnd.github+json',
+        Accept: 'application/json',
+        'Cache-Control': 'no-cache',
       };
       if (this.cachedEtag && this.cachedManifest && fs.existsSync(this.apkPath)) {
         headers['If-None-Match'] = this.cachedEtag;
       }
 
-      const releaseRes = await fetch(this.getReleaseApiUrl(), {
+      const feedRes = await fetch(manifestUrl, {
         headers,
-        signal: AbortSignal.timeout(20_000),
-      });
-
-      if (releaseRes.status === 304) {
-        this.lastError = null;
-        return this.getStatus();
-      }
-      if (releaseRes.status === 404) {
-        this.lastError = null;
-        return this.getStatus();
-      }
-      if (!releaseRes.ok) {
-        throw new Error(`GitHub Releases returned HTTP ${releaseRes.status}`);
-      }
-
-      const etag = releaseRes.headers.get('etag');
-      const release = (await releaseRes.json()) as GitHubReleasePayload;
-      const assets = Array.isArray(release.assets) ? release.assets : [];
-
-      const manifestAsset = assets.find((a) => a.name === 'manifest.json');
-      if (!manifestAsset) {
-        throw new Error('Latest GitHub release is missing manifest.json');
-      }
-
-      const manifestRes = await fetch(manifestAsset.browser_download_url, {
-        headers: { 'User-Agent': `RelayBridge/${this.opts.currentBridgeVersion}` },
         redirect: 'follow',
         signal: AbortSignal.timeout(20_000),
       });
-      if (!manifestRes.ok) {
-        throw new Error(`Failed to fetch manifest.json (HTTP ${manifestRes.status})`);
+
+      if (feedRes.status === 304 || feedRes.status === 404) {
+        this.lastError = null;
+        return this.getStatus();
+      }
+      if (!feedRes.ok) {
+        throw new Error(`Update feed returned HTTP ${feedRes.status}`);
       }
 
-      const manifest = (await manifestRes.json()) as ReleaseManifest;
+      const etag = feedRes.headers.get('etag');
+      const payload = (await feedRes.json()) as Record<string, unknown>;
+
+      let manifest: ReleaseManifest;
+      let apkDownloadUrl: string | null = null;
+      let tarDownloadUrl: string | null = null;
+
+      if (Array.isArray(payload.assets)) {
+        // GitHub Releases API JSON format
+        const assets = payload.assets as GitHubReleaseAsset[];
+        const manifestAsset = assets.find((a) => a.name === 'manifest.json');
+        if (!manifestAsset) {
+          throw new Error('Latest GitHub release is missing manifest.json');
+        }
+        const manifestRes = await fetch(manifestAsset.browser_download_url, {
+          headers: { 'User-Agent': `RelayBridge/${this.opts.currentBridgeVersion}` },
+          redirect: 'follow',
+          signal: AbortSignal.timeout(20_000),
+        });
+        if (!manifestRes.ok) {
+          throw new Error(`Failed to fetch manifest.json (HTTP ${manifestRes.status})`);
+        }
+        manifest = (await manifestRes.json()) as ReleaseManifest;
+        apkDownloadUrl =
+          assets.find((a) => a.name === (manifest.apkFilename || 'Relay.apk'))
+            ?.browser_download_url ?? null;
+        tarDownloadUrl =
+          assets.find((a) => a.name === (manifest.bridgeTarballName || 'relay-bridge.tar.gz'))
+            ?.browser_download_url ?? null;
+      } else {
+        // Direct manifest.json hosted on releases branch (zero API rate limits)
+        manifest = payload as unknown as ReleaseManifest;
+        const baseDirUrl = manifestUrl.slice(0, manifestUrl.lastIndexOf('/') + 1);
+        const explicitApkUrl =
+          typeof payload.apkUrl === 'string' && payload.apkUrl.trim() ? payload.apkUrl.trim() : null;
+        const explicitTarUrl =
+          typeof payload.bridgeTarballUrl === 'string' && payload.bridgeTarballUrl.trim()
+            ? payload.bridgeTarballUrl.trim()
+            : null;
+        apkDownloadUrl =
+          explicitApkUrl ??
+          `${baseDirUrl}${encodeURIComponent(manifest.apkFilename || 'Relay.apk')}`;
+        tarDownloadUrl =
+          explicitTarUrl ??
+          `${baseDirUrl}${encodeURIComponent(manifest.bridgeTarballName || 'relay-bridge.tar.gz')}`;
+      }
+
       if (!manifest.bridgeVersion || !manifest.apkVersionName || !manifest.apkVersionCode) {
         throw new Error('Invalid manifest.json format');
       }
@@ -373,9 +400,7 @@ export class AutoUpdater {
       const prevApkVersionCode = this.cachedManifest?.apkVersionCode ?? 0;
 
       // 1. Download & verify latest Relay.apk so Pixel can 1-tap update over Tailscale
-      const apkAssetName = manifest.apkFilename || 'Relay.apk';
-      const apkAsset = assets.find((a) => a.name === apkAssetName);
-      if (apkAsset && manifest.apkSha256) {
+      if (apkDownloadUrl && manifest.apkSha256) {
         let needApkDownload = !fs.existsSync(this.apkPath);
         if (!needApkDownload) {
           const existingHash = await sha256File(this.apkPath);
@@ -385,7 +410,7 @@ export class AutoUpdater {
         }
         if (needApkDownload) {
           const stagedApk = path.join(this.updatesDir, 'Relay.apk.staged');
-          await this.downloadToFile(apkAsset.browser_download_url, stagedApk);
+          await this.downloadToFile(apkDownloadUrl, stagedApk);
           const actualHash = await sha256File(stagedApk);
           if (actualHash !== manifest.apkSha256.toLowerCase()) {
             fs.unlinkSync(stagedApk);
@@ -414,11 +439,9 @@ export class AutoUpdater {
         !this.bridgeUpdating &&
         compareSemver(manifest.bridgeVersion, this.opts.currentBridgeVersion) > 0
       ) {
-        const tarName = manifest.bridgeTarballName || 'relay-bridge.tar.gz';
-        const tarAsset = assets.find((a) => a.name === tarName);
-        if (tarAsset && manifest.bridgeTarballSha256) {
+        if (tarDownloadUrl && manifest.bridgeTarballSha256) {
           await this.applyBridgeTarballUpdate(
-            tarAsset.browser_download_url,
+            tarDownloadUrl,
             manifest.bridgeTarballSha256.toLowerCase(),
             manifest.bridgeVersion
           );

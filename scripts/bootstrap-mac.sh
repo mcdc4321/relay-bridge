@@ -2,6 +2,7 @@
 set -euo pipefail
 
 REPO="${RELAY_UPDATE_REPO:-mcdc4321/relay-bridge}"
+BASE_URL="https://raw.githubusercontent.com/${REPO}/releases"
 INSTALL_DIR="${HOME}/.relay-bridge/app"
 UPDATES_DIR="${HOME}/.relay-bridge/updates"
 TMP_DIR="$(mktemp -d)"
@@ -29,36 +30,24 @@ if (( NODE_MAJOR < 22 )); then
 fi
 
 echo "==> Checking latest Relay release from github.com/${REPO}..."
-RELEASE_JSON="${TMP_DIR}/release.json"
-curl -fsSL \
-  -H "Accept: application/vnd.github+json" \
-  -H "User-Agent: RelayBootstrap/1.0" \
-  "https://api.github.com/repos/${REPO}/releases/latest" \
-  -o "$RELEASE_JSON"
-
-MANIFEST_URL="$("$NODE_BIN" -e '
-  const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-  const a = (r.assets || []).find((x) => x.name === "manifest.json");
-  if (!a) process.exit(1);
-  console.log(a.browser_download_url);
-' "$RELEASE_JSON")"
-
 MANIFEST_FILE="${TMP_DIR}/manifest.json"
-curl -fsSL "$MANIFEST_URL" -o "$MANIFEST_FILE"
+curl -fsSL \
+  -H "Cache-Control: no-cache" \
+  "${BASE_URL}/manifest.json" \
+  -o "$MANIFEST_FILE"
 
 eval "$("$NODE_BIN" -e '
   const fs = require("fs");
-  const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  const base = process.argv[1];
   const m = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
-  const tarAsset = (r.assets || []).find((x) => x.name === (m.bridgeTarballName || "relay-bridge.tar.gz"));
-  const apkAsset = (r.assets || []).find((x) => x.name === (m.apkFilename || "Relay.apk"));
-  if (!tarAsset) process.exit(1);
+  const tarName = m.bridgeTarballName || "relay-bridge.tar.gz";
+  const apkName = m.apkFilename || "Relay.apk";
   console.log("BRIDGE_VERSION=" + JSON.stringify(m.bridgeVersion || "1.3.0"));
-  console.log("TAR_URL=" + JSON.stringify(tarAsset.browser_download_url));
+  console.log("TAR_URL=" + JSON.stringify(m.bridgeTarballUrl || (base + "/" + tarName)));
   console.log("TAR_SHA256=" + JSON.stringify((m.bridgeTarballSha256 || "").toLowerCase()));
-  console.log("APK_URL=" + JSON.stringify(apkAsset ? apkAsset.browser_download_url : ""));
+  console.log("APK_URL=" + JSON.stringify(m.apkUrl || (base + "/" + apkName)));
   console.log("APK_SHA256=" + JSON.stringify((m.apkSha256 || "").toLowerCase()));
-' "$RELEASE_JSON" "$MANIFEST_FILE")"
+' "$BASE_URL" "$MANIFEST_FILE")"
 
 echo "==> Downloading Relay Bridge v${BRIDGE_VERSION}..."
 TAR_FILE="${TMP_DIR}/relay-bridge.tar.gz"

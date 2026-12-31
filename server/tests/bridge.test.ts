@@ -742,7 +742,7 @@ test('AutoUpdater verifies SHA-256, caches Relay.apk for Pixel download, self-up
     currentBridgeVersion: '1.3.0',
     configStore,
     mode: 'demo',
-    releaseApiUrlOverride: `http://127.0.0.1:${mockPort}/releases/latest`,
+    releaseApiUrlOverride: `http://127.0.0.1:${mockPort}/assets/manifest.json`,
     allowBridgeSelfUpdate: true,
     onAppUpdateAvailable: (m) => {
       notifiedVersion = m.apkVersionName;
