@@ -34,10 +34,13 @@ import java.io.File
 data class RelayUiState(
     val isPaired: Boolean = false,
     val serverUrl: String = "",
+    val backupServerUrls: List<String> = emptyList(),
     val themeMode: String = "system",
     val backgroundSyncEnabled: Boolean = true,
     val isPairingBusy: Boolean = false,
     val pairingError: String? = null,
+    val isUpdatingServerUrl: Boolean = false,
+    val updateServerUrlError: String? = null,
     val chats: List<ChatSummary> = emptyList(),
     val isLoadingChats: Boolean = false,
     val chatsError: String? = null,
@@ -68,6 +71,9 @@ data class RelayUiState(
         get() = updateInfo != null &&
             updateInfo.apkReady &&
             updateInfo.apkVersionCode > BuildConfig.VERSION_CODE
+
+    val isUsingLanOnlyUrl: Boolean
+        get() = PreferencesStore.isPrivateLanUrl(serverUrl)
 }
 
 class RelayViewModel(application: Application) : AndroidViewModel(application) {
@@ -79,6 +85,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         RelayUiState(
             isPaired = prefs.isPaired,
             serverUrl = prefs.serverUrl,
+            backupServerUrls = prefs.getBackupServerUrls(),
             themeMode = prefs.themeMode,
             backgroundSyncEnabled = prefs.backgroundSyncEnabled,
             readMarkers = prefs.getReadMarkers(),
@@ -92,15 +99,57 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     private var activeMessagesJob: Job? = null
 
     init {
+        if (prefs.serverUrl.isNotBlank()) {
+            RelayEventBus.setActiveServerUrl(prefs.serverUrl)
+        }
         viewModelScope.launch {
             RelayEventBus.events.collect { event ->
                 handleWsEvent(event)
             }
         }
+        viewModelScope.launch {
+            RelayEventBus.activeServerUrl.collect { activeUrl ->
+                if (activeUrl.isNotBlank() && activeUrl != _uiState.value.serverUrl) {
+                    _uiState.update {
+                        it.copy(
+                            serverUrl = activeUrl,
+                            backupServerUrls = prefs.getBackupServerUrls(),
+                        )
+                    }
+                    RelaySyncService.reconnect(app)
+                }
+            }
+        }
         if (prefs.isPaired) {
             refreshChats()
+            refreshDiagnosticsAndEndpointsSilently()
             fetchUpdateStatusSilently()
             RelaySyncService.start(app)
+        }
+    }
+
+    private fun refreshDiagnosticsAndEndpointsSilently() {
+        if (!prefs.isPaired) return
+        viewModelScope.launch {
+            val diag = runCatching { api.getDiagnostics() }.getOrNull() ?: return@launch
+            _uiState.update {
+                it.copy(
+                    diagnostics = diag,
+                    serverUrl = prefs.serverUrl,
+                    backupServerUrls = prefs.getBackupServerUrls(),
+                )
+            }
+            val upgraded = runCatching { api.tryAutoUpgradeFromLan() }.getOrNull()
+            if (upgraded != null) {
+                _uiState.update {
+                    it.copy(
+                        serverUrl = upgraded,
+                        backupServerUrls = prefs.getBackupServerUrls(),
+                        toastMessage = "Switched to Tailscale ($upgraded) so Relay works anywhere",
+                    )
+                }
+                RelaySyncService.reconnect(app)
+            }
         }
     }
 
@@ -151,6 +200,14 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 fetchUpdateStatusSilently()
             }
             is RelayWsEvent.Connected -> {
+                api.ingestEndpoints(event.endpoints)
+                _uiState.update {
+                    it.copy(
+                        serverUrl = prefs.serverUrl,
+                        backupServerUrls = prefs.getBackupServerUrls(),
+                        chatsError = null,
+                    )
+                }
                 refreshChats(silent = true)
                 fetchUpdateStatusSilently()
             }
@@ -169,6 +226,63 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(toastMessage = msg) }
     }
 
+    fun clearUpdateServerUrlError() {
+        _uiState.update { it.copy(updateServerUrlError = null) }
+    }
+
+    fun updateServerUrl(rawInput: String, onSuccess: () -> Unit) {
+        val (cleanUrl, extractedToken) = PreferencesStore.parsePairingInput(rawInput, "")
+        if (cleanUrl.isBlank()) {
+            _uiState.update {
+                it.copy(updateServerUrlError = "Enter your Mac's Tailscale URL (e.g. https://macbook-pro....ts.net) or Tailscale IP (100.x.y.z)")
+            }
+            return
+        }
+        val tokenToUse = extractedToken.ifBlank { prefs.authToken }
+        if (tokenToUse.isBlank()) {
+            _uiState.update {
+                it.copy(updateServerUrlError = "Missing pairing token. Paste a full pairing link or sign out and pair again.")
+            }
+            return
+        }
+
+        _uiState.update { it.copy(isUpdatingServerUrl = true, updateServerUrlError = null) }
+        viewModelScope.launch {
+            try {
+                val diag = api.testConnection(cleanUrl, tokenToUse)
+                prefs.authToken = tokenToUse
+                prefs.promoteServerUrl(cleanUrl)
+                api.ingestEndpoints(diag.endpoints)
+                val upgraded = runCatching { api.tryAutoUpgradeFromLan() }.getOrNull()
+                val activeUrl = upgraded ?: prefs.serverUrl
+                RelayEventBus.setActiveServerUrl(activeUrl)
+                _uiState.update {
+                    it.copy(
+                        serverUrl = activeUrl,
+                        backupServerUrls = prefs.getBackupServerUrls(),
+                        diagnostics = diag,
+                        chatsError = null,
+                        isUpdatingServerUrl = false,
+                        updateServerUrlError = null,
+                        toastMessage = "Connected to $activeUrl",
+                    )
+                }
+                RelaySyncService.reconnect(app)
+                refreshChats()
+                fetchUpdateStatusSilently()
+                onSuccess()
+            } catch (e: Exception) {
+                val hint = formatConnectionError(e.message, cleanUrl)
+                _uiState.update {
+                    it.copy(
+                        isUpdatingServerUrl = false,
+                        updateServerUrlError = hint,
+                    )
+                }
+            }
+        }
+    }
+
     fun pairWithBridge(rawUrl: String, rawToken: String) {
         val (cleanUrl, cleanToken) = PreferencesStore.parsePairingInput(rawUrl, rawToken)
         if (cleanUrl.isBlank()) {
@@ -185,28 +299,35 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val diag = api.testConnection(cleanUrl, cleanToken)
                 prefs.saveCredentials(cleanUrl, cleanToken)
+                api.ingestEndpoints(diag.endpoints)
+                val upgraded = runCatching { api.tryAutoUpgradeFromLan() }.getOrNull()
+                val activeUrl = upgraded ?: cleanUrl
+                RelayEventBus.setActiveServerUrl(activeUrl)
                 _uiState.update {
                     it.copy(
                         isPaired = true,
-                        serverUrl = cleanUrl,
+                        serverUrl = activeUrl,
+                        backupServerUrls = prefs.getBackupServerUrls(),
                         isPairingBusy = false,
                         pairingError = null,
                         diagnostics = diag,
-                        toastMessage = "Connected to Mac Bridge",
+                        toastMessage = if (upgraded != null) {
+                            "Connected & upgraded to Tailscale ($upgraded)"
+                        } else {
+                            "Connected to Mac Bridge"
+                        },
                     )
                 }
                 RelaySyncService.start(app)
                 refreshChats()
+                fetchUpdateStatusSilently()
             } catch (e: Exception) {
-                val hint = if (e.message?.contains("Unable to resolve host", ignoreCase = true) == true ||
-                    e.message?.contains("timeout", ignoreCase = true) == true ||
-                    e.message?.contains("Failed to connect", ignoreCase = true) == true
-                ) {
-                    "${e.message}. Make sure Tailscale is switched ON on your Pixel and Relay is running on your Mac."
-                } else {
-                    e.message ?: "Failed to connect to Mac Bridge"
+                _uiState.update {
+                    it.copy(
+                        isPairingBusy = false,
+                        pairingError = formatConnectionError(e.message, cleanUrl),
+                    )
                 }
-                _uiState.update { it.copy(isPairingBusy = false, pairingError = hint) }
             }
         }
     }
@@ -214,6 +335,7 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     fun signOut() {
         RelaySyncService.stop(app)
         prefs.clearCredentials()
+        RelayEventBus.setActiveServerUrl("")
         RelayEventBus.foregroundChatGuid = null
         _uiState.update {
             RelayUiState(
@@ -283,6 +405,8 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         chats = chats,
+                        serverUrl = prefs.serverUrl,
+                        backupServerUrls = prefs.getBackupServerUrls(),
                         isLoadingChats = false,
                         chatsError = null,
                         readMarkers = prefs.getReadMarkers(),
@@ -294,11 +418,30 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         isLoadingChats = false,
-                        chatsError = e.message ?: "Unable to reach Mac Bridge",
+                        chatsError = formatConnectionError(e.message, prefs.serverUrl),
                     )
                 }
             }
         }
+    }
+
+    private fun formatConnectionError(rawMessage: String?, targetUrl: String): String {
+        val msg = rawMessage.orEmpty()
+        val isNetworkFailure = msg.contains("failed to connect", ignoreCase = true) ||
+            msg.contains("Unable to resolve host", ignoreCase = true) ||
+            msg.contains("timeout", ignoreCase = true) ||
+            msg.contains("timed out", ignoreCase = true) ||
+            msg.contains("EHOSTUNREACH", ignoreCase = true) ||
+            msg.contains("ENETUNREACH", ignoreCase = true)
+
+        if (!isNetworkFailure && msg.isNotBlank()) {
+            return msg
+        }
+
+        if (PreferencesStore.isPrivateLanUrl(targetUrl)) {
+            return "Can't reach Mac at $targetUrl from this network (home Wi-Fi address only). Tap \"Change Bridge URL\" to enter your Mac's Tailscale address (https://...ts.net) so Relay works anywhere."
+        }
+        return "Can't reach Mac at $targetUrl. Make sure Tailscale is switched ON on your Pixel and your Mac is awake with Relay running."
     }
 
     fun openChat(chatGuid: String) {
@@ -653,9 +796,20 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val diag = api.getDiagnostics()
-                _uiState.update { it.copy(diagnostics = diag) }
+                val upgraded = runCatching { api.tryAutoUpgradeFromLan() }.getOrNull()
+                _uiState.update {
+                    it.copy(
+                        diagnostics = diag,
+                        serverUrl = upgraded ?: prefs.serverUrl,
+                        backupServerUrls = prefs.getBackupServerUrls(),
+                    )
+                }
+                if (upgraded != null) {
+                    RelaySyncService.reconnect(app)
+                    showToast("Upgraded to Tailscale ($upgraded)")
+                }
             } catch (e: Exception) {
-                showToast(e.message ?: "Unable to fetch bridge status")
+                showToast(formatConnectionError(e.message, prefs.serverUrl))
             }
         }
         fetchUpdateStatusSilently()

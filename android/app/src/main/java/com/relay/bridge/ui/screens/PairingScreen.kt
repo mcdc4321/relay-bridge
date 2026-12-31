@@ -41,6 +41,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.relay.bridge.R
+import com.relay.bridge.data.PreferencesStore
 import com.relay.bridge.ui.theme.LocalRelayColors
 
 @Composable
@@ -52,6 +53,7 @@ fun PairingScreen(
     val colors = LocalRelayColors.current
     var serverUrl by remember { mutableStateOf("") }
     var token by remember { mutableStateOf("") }
+    val typedLanWarning = serverUrl.isNotBlank() && PreferencesStore.isPrivateLanUrl(serverUrl)
 
     Box(
         modifier = Modifier
@@ -111,6 +113,15 @@ fun PairingScreen(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
                 )
+
+                if (typedLanWarning) {
+                    Text(
+                        text = "Heads up: That looks like a home Wi-Fi IP. Use your Mac's Tailscale URL (https://...ts.net or 100.x.y.z) so Relay works anywhere on 5G — or connect once at home and Relay will auto-upgrade to Tailscale.",
+                        color = colors.offlineAmber,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                    )
+                }
 
                 OutlinedTextField(
                     value = token,

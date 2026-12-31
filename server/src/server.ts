@@ -17,6 +17,7 @@ import type {
 } from './types.js';
 import type { ChatDbWatcher } from './watcher.js';
 import type { AutoUpdater } from './updater.js';
+import type { NetworkDiscovery } from './network.js';
 
 export function reconcileChatUnreadCount(
   appleUnreadCount: number,
@@ -51,6 +52,7 @@ export interface BridgeServerOptions {
   pushNotifier: PushNotifier;
   watcher: ChatDbWatcher;
   updater?: AutoUpdater;
+  network?: NetworkDiscovery;
   triggerDemoIncoming?: (chatGuid?: string, text?: string) => void;
 }
 
@@ -228,7 +230,8 @@ export class RelayBridgeServer {
         type: 'connected',
         mode: this.opts.mode,
         serverTime: Date.now(),
-        bridgeVersion: this.opts.bridgeVersion ?? '1.3.2',
+        bridgeVersion: this.opts.bridgeVersion ?? '1.4.0',
+        endpoints: this.opts.network?.getEndpoints(),
       };
       ws.send(JSON.stringify(hello));
 
@@ -736,9 +739,10 @@ export class RelayBridgeServer {
       const readable = this.opts.chatDb.isReadable();
       const counts = this.opts.chatDb.getCounts();
       const contactStats = this.opts.contacts.getStats();
+      const endpoints = this.opts.network?.getEndpointsAndRefreshIfStale();
       const diagnostics: BridgeDiagnostics = {
         mode: this.opts.mode,
-        bridgeVersion: this.opts.bridgeVersion ?? '1.3.2',
+        bridgeVersion: this.opts.bridgeVersion ?? '1.4.0',
         autoUpdateEnabled: this.opts.configStore.get().autoUpdateEnabled,
         platform: process.platform,
         nodeVersion: process.version,
@@ -752,6 +756,7 @@ export class RelayBridgeServer {
         pushSubscribers: this.opts.configStore.getSubscriptions().length,
         connectedClients: this.wss.clients.size,
         uptimeSeconds: Math.floor((Date.now() - this.startedAt) / 1000),
+        endpoints,
       };
       sendJson(res, 200, diagnostics);
       return;
@@ -762,8 +767,8 @@ export class RelayBridgeServer {
       if (!this.opts.updater) {
         const cfg = this.opts.configStore.get();
         sendJson(res, 200, {
-          bridgeVersion: this.opts.bridgeVersion ?? '1.3.2',
-          latestBridgeVersion: this.opts.bridgeVersion ?? '1.3.2',
+          bridgeVersion: this.opts.bridgeVersion ?? '1.4.0',
+          latestBridgeVersion: this.opts.bridgeVersion ?? '1.4.0',
           bridgeUpdateAvailable: false,
           bridgeUpdating: false,
           autoUpdateEnabled: cfg.autoUpdateEnabled,
@@ -813,13 +818,18 @@ export class RelayBridgeServer {
     // GET /api/pairing-qr
     if (pathname === '/api/pairing-qr' && method === 'GET') {
       const token = this.opts.configStore.get().authToken;
-      const pairUrl = `${this.getBaseUrl(req)}/?pair=${encodeURIComponent(token)}`;
+      const endpoints = this.opts.network
+        ? await this.opts.network.refresh({ autoConfigureServe: false })
+        : undefined;
+      const preferredBase =
+        endpoints?.tailscaleHttpsUrl ?? endpoints?.tailscaleDirectUrl ?? this.getBaseUrl(req);
+      const pairUrl = `${preferredBase}/?pair=${encodeURIComponent(token)}`;
       const qrDataUrl = await QRCode.toDataURL(pairUrl, {
         margin: 2,
         width: 240,
         color: { dark: '#0B1220', light: '#FFFFFF' },
       });
-      sendJson(res, 200, { pairUrl, token, qrDataUrl });
+      sendJson(res, 200, { pairUrl, token, qrDataUrl, endpoints });
       return;
     }
 

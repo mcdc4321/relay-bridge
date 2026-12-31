@@ -44,6 +44,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -96,6 +97,7 @@ fun InboxScreen(
     onSearchChange: (String) -> Unit,
     onRefresh: () -> Unit,
     onInstallUpdate: () -> Unit,
+    onOpenChangeBridgeUrl: () -> Unit,
     onOpenNewMessage: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
@@ -343,15 +345,48 @@ fun InboxScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 14.dp, vertical = 8.dp),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(14.dp),
                     color = colors.danger.copy(alpha = 0.12f),
                 ) {
-                    Text(
-                        text = state.chatsError,
-                        color = colors.danger,
-                        fontSize = 13.sp,
+                    Column(
                         modifier = Modifier.padding(12.dp),
-                    )
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = state.chatsError,
+                            color = colors.danger,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = onOpenChangeBridgeUrl,
+                                shape = RoundedCornerShape(999.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = colors.imessageBubble,
+                                    contentColor = Color.White,
+                                ),
+                            ) {
+                                Text(
+                                    text = "Change Bridge URL",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onRefresh,
+                                shape = RoundedCornerShape(999.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = "Retry",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
                 }
             }
 

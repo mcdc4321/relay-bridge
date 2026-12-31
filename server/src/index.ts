@@ -1,3 +1,4 @@
+import { spawn, type ChildProcess } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,6 +7,7 @@ import { ChatDatabase } from './chatDb.js';
 import { ConfigStore } from './config.js';
 import { ContactResolver } from './contacts.js';
 import { createDemoEnvironment, DEMO_CONTACTS } from './demoDb.js';
+import { NetworkDiscovery } from './network.js';
 import { PushNotifier } from './push.js';
 import { MacOSMessageSender, type MessageSender } from './sender.js';
 import { reconcileChatUnreadCount, RelayBridgeServer } from './server.js';
@@ -46,17 +48,21 @@ function parseCliArgs(argv: string[]): CliArgs {
   return args;
 }
 
-function getLanIp(): string | null {
-  const nets = os.networkInterfaces();
-  for (const entries of Object.values(nets)) {
-    if (!entries) continue;
-    for (const net of entries) {
-      if (net.family === 'IPv4' && !net.internal) {
-        return net.address;
-      }
-    }
+function startAcSleepPrevention(): ChildProcess | null {
+  if (process.platform !== 'darwin') return null;
+  try {
+    // -s prevents idle sleep only while plugged into AC power; -w ties lifetime to this process
+    const proc = spawn('/usr/bin/caffeinate', ['-s', '-w', String(process.pid)], {
+      stdio: 'ignore',
+    });
+    proc.on('error', () => {
+      // ignore if caffeinate is unavailable
+    });
+    proc.unref();
+    return proc;
+  } catch {
+    return null;
   }
-  return null;
 }
 
 async function main(): Promise<void> {
@@ -93,6 +99,7 @@ async function main(): Promise<void> {
 
   const chatDb = new ChatDatabase(dbPath, contacts);
   const pushNotifier = new PushNotifier(configStore);
+  const network = new NetworkDiscovery(cli.port, mode);
 
   let serverRef: RelayBridgeServer | null = null;
   const watcher = new ChatDbWatcher(
@@ -193,6 +200,7 @@ async function main(): Promise<void> {
     pushNotifier,
     watcher,
     updater,
+    network,
     triggerDemoIncoming,
   });
   serverRef = server;
@@ -200,6 +208,10 @@ async function main(): Promise<void> {
   const bound = await server.listen();
   watcher.start();
   updater.start();
+  const endpoints = await network.refresh({ autoConfigureServe: mode === 'macos-live' });
+  network.start();
+
+  const caffeinateProc = mode === 'macos-live' ? startAcSleepPrevention() : null;
 
   // Periodically refresh macOS Contacts so newly added iPhone contacts resolve automatically
   let contactsRefreshTimer: NodeJS.Timeout | null = null;
@@ -215,19 +227,24 @@ async function main(): Promise<void> {
   }
 
   const token = configStore.get().authToken;
-  const lanIp = getLanIp();
   const localUrl = `http://localhost:${bound.port}`;
-  const lanUrl = lanIp ? `http://${lanIp}:${bound.port}` : localUrl;
-  const pairUrl = `${lanUrl}/?pair=${encodeURIComponent(token)}`;
+  const preferredUrl = endpoints.preferredUrl || localUrl;
+  const pairUrl = `${preferredUrl}/?pair=${encodeURIComponent(token)}`;
 
   console.log('');
   console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
   console.log(`  Relay Bridge v${bridgeVersion} (${mode === 'demo' ? 'DEMO SIMULATOR' : 'macOS LIVE'})`);
   console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-  console.log(`  Local URL:      ${localUrl}`);
-  if (lanIp) {
-    console.log(`  LAN URL:        ${lanUrl}`);
+  if (endpoints.tailscaleHttpsUrl) {
+    console.log(`  Anywhere URL:   ${endpoints.tailscaleHttpsUrl}  (Works on 5G & any Wi-Fi)`);
   }
+  if (endpoints.tailscaleDirectUrl) {
+    console.log(`  Tailscale IP:   ${endpoints.tailscaleDirectUrl}`);
+  }
+  if (endpoints.lanUrl) {
+    console.log(`  Home Wi-Fi URL: ${endpoints.lanUrl}`);
+  }
+  console.log(`  Local URL:      ${localUrl}`);
   console.log(`  Pairing Token:  ${token}`);
   console.log(`  Config Dir:     ${configStore.configDir}`);
   console.log(`  Messages DB:    ${dbPath}`);
@@ -238,14 +255,20 @@ async function main(): Promise<void> {
   console.log(
     `  Auto-Updates:   ${configStore.get().autoUpdateEnabled ? `Enabled (${configStore.get().updateRepo})` : 'Disabled'}`
   );
-  console.log('');
-  console.log('  Remote HTTPS (Recommended for Pixel PWA & Push):');
-  console.log(`    tailscale serve --bg ${bound.port}`);
+  if (!endpoints.tailscaleHttpsUrl && !endpoints.tailscaleDirectUrl) {
+    console.log('');
+    console.log('  Tip: Install & sign into Tailscale on Mac + Pixel so Relay works anywhere:');
+    console.log(`    tailscale serve --bg ${bound.port}`);
+  }
   console.log('');
 
   try {
     const asciiQr = await QRCode.toString(pairUrl, { type: 'terminal', small: true });
-    console.log('  Scan on your Pixel to pair (same Wi-Fi):');
+    console.log(
+      endpoints.tailscaleHttpsUrl || endpoints.tailscaleDirectUrl
+        ? '  Scan on your Pixel to pair (works anywhere via Tailscale):'
+        : '  Scan on your Pixel to pair (same Wi-Fi):'
+    );
     console.log(asciiQr);
   } catch {
     console.log(`  Pair URL: ${pairUrl}`);
@@ -257,6 +280,14 @@ async function main(): Promise<void> {
       clearInterval(contactsRefreshTimer);
       contactsRefreshTimer = null;
     }
+    if (caffeinateProc && !caffeinateProc.killed) {
+      try {
+        caffeinateProc.kill();
+      } catch {
+        // ignore
+      }
+    }
+    network.stop();
     updater.stop();
     watcher.stop();
     await server.close();

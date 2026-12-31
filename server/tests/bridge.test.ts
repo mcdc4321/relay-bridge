@@ -869,3 +869,45 @@ test('AutoUpdater verifies SHA-256, caches Relay.apk for Pixel download, self-up
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('NetworkDiscovery classifies Tailscale vs LAN IPs and parses Tailscale Serve HTTPS URLs', async () => {
+  const {
+    isPrivateLanIp,
+    isTailscaleCgnatIp,
+    parseTailscaleServeForPort,
+    NetworkDiscovery,
+  } = await import('../src/network.js');
+
+  assert.equal(isTailscaleCgnatIp('100.64.0.1'), true);
+  assert.equal(isTailscaleCgnatIp('100.101.42.9'), true);
+  assert.equal(isTailscaleCgnatIp('100.127.255.254'), true);
+  assert.equal(isTailscaleCgnatIp('100.63.0.1'), false);
+  assert.equal(isTailscaleCgnatIp('192.168.1.3'), false);
+
+  assert.equal(isPrivateLanIp('192.168.1.3'), true);
+  assert.equal(isPrivateLanIp('10.0.0.42'), true);
+  assert.equal(isPrivateLanIp('172.16.5.4'), true);
+  assert.equal(isPrivateLanIp('100.101.42.9'), false);
+  assert.equal(isPrivateLanIp('8.8.8.8'), false);
+
+  const sampleServeJson = {
+    TCP: { '443': { HTTPS: true } },
+    Web: {
+      'macbook-pro.tail1234.ts.net:443': {
+        Handlers: {
+          '/': { Proxy: 'http://127.0.0.1:8787' },
+        },
+      },
+    },
+  };
+  assert.equal(
+    parseTailscaleServeForPort(sampleServeJson, 8787),
+    'https://macbook-pro.tail1234.ts.net'
+  );
+  assert.equal(parseTailscaleServeForPort(sampleServeJson, 9999), null);
+
+  const discovery = new NetworkDiscovery(8787, 'demo');
+  const endpoints = discovery.getEndpointsAndRefreshIfStale();
+  assert.ok(typeof endpoints.preferredUrl === 'string' && endpoints.preferredUrl.startsWith('http'));
+  assert.ok(Array.isArray(endpoints.allUrls));
+});

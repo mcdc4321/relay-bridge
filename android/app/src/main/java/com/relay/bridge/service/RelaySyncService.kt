@@ -33,6 +33,7 @@ class RelaySyncService : Service() {
     private var retryDelayMs = 2_000L
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var isConnecting = false
+    private var lastNetworkHandle: Long? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -52,6 +53,12 @@ class RelaySyncService : Service() {
         if (!prefs.isPaired || !prefs.backgroundSyncEnabled) {
             stopSelf()
             return START_NOT_STICKY
+        }
+
+        if (intent?.action == ACTION_RECONNECT) {
+            synchronized(wsLock) { retryDelayMs = 2_000L }
+            connectNow()
+            return START_STICKY
         }
 
         // Keep existing healthy WebSocket alive instead of reconnecting on every Activity.onResume
@@ -155,6 +162,15 @@ class RelaySyncService : Service() {
                     RelayEventBus.emit(event)
 
                     when (event) {
+                        is RelayWsEvent.Connected -> {
+                            app.apiClient.ingestEndpoints(event.endpoints)
+                            serviceScope.launch {
+                                val upgraded = app.apiClient.tryAutoUpgradeFromLan()
+                                if (upgraded != null) {
+                                    connectNow()
+                                }
+                            }
+                        }
                         is RelayWsEvent.NewMessages -> {
                             for (msg in event.messages) {
                                 if (msg.isFromMe) {
@@ -200,7 +216,7 @@ class RelaySyncService : Service() {
                     if (wasCurrent) {
                         RelayEventBus.setConnectionState(false, reason.ifBlank { null })
                         updateStatusNotification(false)
-                        scheduleReconnect()
+                        scheduleReconnect(tryFailover = false)
                     }
                 }
 
@@ -217,7 +233,7 @@ class RelaySyncService : Service() {
                     if (wasCurrent) {
                         RelayEventBus.setConnectionState(false, t.message)
                         updateStatusNotification(false)
-                        scheduleReconnect()
+                        scheduleReconnect(tryFailover = true)
                     }
                 }
             })
@@ -229,12 +245,22 @@ class RelaySyncService : Service() {
         prevSocket?.cancel()
     }
 
-    private fun scheduleReconnect() {
+    private fun scheduleReconnect(tryFailover: Boolean) {
         synchronized(wsLock) {
             reconnectJob?.cancel()
             val delayMs = retryDelayMs
             retryDelayMs = (retryDelayMs * 1.7).toLong().coerceAtMost(30_000L)
             reconnectJob = serviceScope.launch {
+                if (tryFailover) {
+                    val switched = runCatching {
+                        RelayApp.instance.apiClient.failoverToReachableEndpoint(excludeCurrent = true)
+                    }.getOrNull()
+                    if (switched != null) {
+                        synchronized(wsLock) { retryDelayMs = 2_000L }
+                        connectNow()
+                        return@launch
+                    }
+                }
                 delay(delayMs)
                 connectNow()
             }
@@ -245,16 +271,35 @@ class RelaySyncService : Service() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                val shouldReconnect = synchronized(wsLock) {
-                    if (activeWebSocket == null && !isConnecting && !RelayEventBus.isLiveConnected.value) {
+                val handle = network.networkHandle
+                val (networkChanged, needsConnect) = synchronized(wsLock) {
+                    val prev = lastNetworkHandle
+                    lastNetworkHandle = handle
+                    val changed = prev != null && prev != handle
+                    val disconnected = activeWebSocket == null && !isConnecting && !RelayEventBus.isLiveConnected.value
+                    if (changed || disconnected) {
                         retryDelayMs = 2_000L
-                        true
-                    } else {
-                        false
                     }
+                    changed to disconnected
                 }
-                if (shouldReconnect) {
-                    connectNow()
+
+                if (networkChanged) {
+                    // Phone switched between Wi-Fi and 5G — probe all endpoints and re-bind socket on new interface
+                    serviceScope.launch {
+                        val winner = runCatching {
+                            RelayApp.instance.apiClient.failoverToReachableEndpoint(excludeCurrent = false)
+                        }.getOrNull()
+                        if (winner != null || !RelayEventBus.isLiveConnected.value) {
+                            connectNow()
+                        }
+                    }
+                } else if (needsConnect) {
+                    serviceScope.launch {
+                        runCatching {
+                            RelayApp.instance.apiClient.failoverToReachableEndpoint(excludeCurrent = false)
+                        }
+                        connectNow()
+                    }
                 }
             }
         }
@@ -270,6 +315,7 @@ class RelaySyncService : Service() {
 
     companion object {
         private const val ACTION_START = "com.relay.bridge.ACTION_START_SYNC"
+        private const val ACTION_RECONNECT = "com.relay.bridge.ACTION_RECONNECT_SYNC"
         private const val ACTION_STOP = "com.relay.bridge.ACTION_STOP_SYNC"
 
         fun start(context: Context) {
@@ -277,6 +323,17 @@ class RelaySyncService : Service() {
             if (!prefs.isPaired || !prefs.backgroundSyncEnabled) return
             val intent = Intent(context, RelaySyncService::class.java).apply {
                 action = ACTION_START
+            }
+            runCatching {
+                ContextCompat.startForegroundService(context, intent)
+            }
+        }
+
+        fun reconnect(context: Context) {
+            val prefs = RelayApp.instance.preferences
+            if (!prefs.isPaired || !prefs.backgroundSyncEnabled) return
+            val intent = Intent(context, RelaySyncService::class.java).apply {
+                action = ACTION_RECONNECT
             }
             runCatching {
                 ContextCompat.startForegroundService(context, intent)

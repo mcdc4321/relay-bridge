@@ -5,6 +5,11 @@ import coil.ImageLoader
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -22,13 +27,24 @@ import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 class RelayApiClient(private val store: PreferencesStore) {
+    private class HttpStatusException(val code: Int, message: String) : IOException(message)
+
     val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .pingInterval(25, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
+
+    private val probeClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .writeTimeout(4, TimeUnit.SECONDS)
+        .pingInterval(0, TimeUnit.SECONDS)
+        .build()
+
+    private val failoverMutex = Mutex()
 
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
@@ -80,8 +96,92 @@ class RelayApiClient(private val store: PreferencesStore) {
             .build()
     }
 
-    private suspend fun executeJson(request: Request): JSONObject = withContext(Dispatchers.IO) {
-        httpClient.newCall(request).execute().use { resp ->
+    fun ingestEndpoints(endpoints: BridgeEndpoints?) {
+        if (endpoints == null) return
+        val urls = buildList {
+            endpoints.tailscaleHttpsUrl?.let { add(it) }
+            endpoints.tailscaleDirectUrl?.let { add(it) }
+            endpoints.lanUrl?.let { add(it) }
+            addAll(endpoints.allUrls)
+        }
+        store.mergeDiscoveredEndpoints(urls)
+    }
+
+    private suspend fun probeEndpoint(url: String, token: String): Pair<String, BridgeDiagnostics>? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = buildRequest("/api/diagnostics", url, token).get().build()
+                probeClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@runCatching null
+                    val bodyStr = resp.body?.string().orEmpty()
+                    val json = JSONObject(bodyStr)
+                    url to RelayJsonParser.parseDiagnostics(json)
+                }
+            }.getOrNull()
+        }
+
+    /**
+     * If currently connected over a home-only LAN IP, silently checks whether any
+     * saved Tailscale/Anywhere address is reachable right now and promotes it.
+     */
+    suspend fun tryAutoUpgradeFromLan(): String? {
+        val current = store.serverUrl
+        val token = store.authToken
+        if (token.isBlank() || !PreferencesStore.isPrivateLanUrl(current)) return null
+
+        val anywhereCandidates = store.getAllCandidateUrls()
+            .filter { PreferencesStore.isAnywhereUrl(it) && !it.equals(current, ignoreCase = true) }
+            .sortedBy { PreferencesStore.endpointPriority(it) }
+        if (anywhereCandidates.isEmpty()) return null
+
+        return failoverMutex.withLock {
+            if (!PreferencesStore.isPrivateLanUrl(store.serverUrl)) return@withLock null
+            val results = coroutineScope {
+                anywhereCandidates.map { url -> async { probeEndpoint(url, token) } }.awaitAll()
+            }.filterNotNull()
+
+            val best = results.minByOrNull { PreferencesStore.endpointPriority(it.first) } ?: return@withLock null
+            store.promoteServerUrl(best.first)
+            ingestEndpoints(best.second.endpoints)
+            RelayEventBus.setActiveServerUrl(best.first)
+            best.first
+        }
+    }
+
+    /**
+     * Probes all known endpoints in parallel and switches to the highest-priority
+     * reachable address (Tailscale HTTPS > Tailscale IP > Public > Home Wi-Fi LAN).
+     */
+    suspend fun failoverToReachableEndpoint(excludeCurrent: Boolean = true): String? {
+        val token = store.authToken
+        if (token.isBlank()) return null
+
+        return failoverMutex.withLock {
+            val current = store.serverUrl
+            val candidates = store.getAllCandidateUrls()
+                .filter { !excludeCurrent || !it.equals(current, ignoreCase = true) }
+                .sortedBy { PreferencesStore.endpointPriority(it) }
+            if (candidates.isEmpty()) return@withLock null
+
+            val reachable = coroutineScope {
+                candidates.map { url -> async { probeEndpoint(url, token) } }.awaitAll()
+            }.filterNotNull()
+
+            val best = reachable.minByOrNull { PreferencesStore.endpointPriority(it.first) } ?: return@withLock null
+            if (!best.first.equals(current, ignoreCase = true)) {
+                store.promoteServerUrl(best.first)
+                RelayEventBus.setActiveServerUrl(best.first)
+            }
+            ingestEndpoints(best.second.endpoints)
+            best.first
+        }
+    }
+
+    private suspend fun executeJsonSingle(
+        request: Request,
+        client: OkHttpClient = httpClient,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        client.newCall(request).execute().use { resp ->
             val bodyStr = resp.body?.string().orEmpty()
             val json = runCatching { JSONObject(bodyStr) }.getOrNull()
             if (!resp.isSuccessful) {
@@ -90,25 +190,49 @@ class RelayApiClient(private val store: PreferencesStore) {
                         401 -> "Invalid pairing token (401). Double-check your token from Mac Terminal."
                         else -> "Server error (HTTP ${resp.code})"
                     }
-                throw IOException(errMsg)
+                throw HttpStatusException(resp.code, errMsg)
             }
             json ?: JSONObject()
         }
     }
 
+    private suspend fun executeJsonWithFailover(
+        client: OkHttpClient = httpClient,
+        build: () -> Request,
+    ): JSONObject {
+        val initialUrl = store.serverUrl
+        return try {
+            executeJsonSingle(build(), client)
+        } catch (e: HttpStatusException) {
+            throw e
+        } catch (e: IOException) {
+            val switched = failoverToReachableEndpoint(excludeCurrent = true)
+            if (switched != null && !switched.equals(initialUrl, ignoreCase = true)) {
+                executeJsonSingle(build(), client)
+            } else {
+                throw e
+            }
+        }
+    }
+
     suspend fun testConnection(serverUrl: String, token: String): BridgeDiagnostics {
         val req = buildRequest("/api/diagnostics", serverUrl, token).get().build()
-        return RelayJsonParser.parseDiagnostics(executeJson(req))
+        val diag = RelayJsonParser.parseDiagnostics(executeJsonSingle(req))
+        ingestEndpoints(diag.endpoints)
+        return diag
     }
 
     suspend fun getDiagnostics(): BridgeDiagnostics {
-        val req = buildRequest("/api/diagnostics").get().build()
-        return RelayJsonParser.parseDiagnostics(executeJson(req))
+        val json = executeJsonWithFailover { buildRequest("/api/diagnostics").get().build() }
+        val diag = RelayJsonParser.parseDiagnostics(json)
+        ingestEndpoints(diag.endpoints)
+        return diag
     }
 
     suspend fun getChats(limit: Int = 80, scope: String = "inbox"): List<ChatSummary> {
-        val req = buildRequest("/api/chats?limit=$limit&scope=$scope").get().build()
-        val json = executeJson(req)
+        val json = executeJsonWithFailover {
+            buildRequest("/api/chats?limit=$limit&scope=$scope").get().build()
+        }
         val arr = json.optJSONArray("chats") ?: JSONArray()
         return buildList(arr.length()) {
             for (i in 0 until arr.length()) {
@@ -123,10 +247,8 @@ class RelayApiClient(private val store: PreferencesStore) {
         beforeRowId: Long? = null,
     ): MessagesPage {
         val beforeQuery = if (beforeRowId != null) "&beforeRowId=$beforeRowId" else ""
-        val req = buildRequest("/api/chats/${enc(chatGuid)}/messages?limit=$limit$beforeQuery")
-            .get()
-            .build()
-        val json = executeJson(req)
+        val path = "/api/chats/${enc(chatGuid)}/messages?limit=$limit$beforeQuery"
+        val json = executeJsonWithFailover { buildRequest(path).get().build() }
         val chat = RelayJsonParser.parseChat(json.getJSONObject("chat"))
         val arr = json.optJSONArray("messages") ?: JSONArray()
         val messages = buildList(arr.length()) {
@@ -142,8 +264,8 @@ class RelayApiClient(private val store: PreferencesStore) {
     }
 
     suspend fun searchMessages(query: String): List<SearchHit> {
-        val req = buildRequest("/api/search?q=${enc(query)}").get().build()
-        val json = executeJson(req)
+        val path = "/api/search?q=${enc(query)}"
+        val json = executeJsonWithFailover { buildRequest(path).get().build() }
         val arr = json.optJSONArray("results") ?: JSONArray()
         return buildList(arr.length()) {
             for (i in 0 until arr.length()) {
@@ -176,9 +298,11 @@ class RelayApiClient(private val store: PreferencesStore) {
             put("service", service)
             put("text", text)
         }
-        val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
-        val req = buildRequest("/api/messages/send").post(body).build()
-        val resp = executeJson(req)
+        val bodyStr = payload.toString()
+        val mediaType = "application/json; charset=utf-8".toMediaType()
+        val resp = executeJsonWithFailover {
+            buildRequest("/api/messages/send").post(bodyStr.toRequestBody(mediaType)).build()
+        }
         return resp.optString("chatGuid", "").takeIf { it.isNotEmpty() }
     }
 
@@ -196,10 +320,12 @@ class RelayApiClient(private val store: PreferencesStore) {
             put("reactionType", reactionType)
             put("emoji", emoji)
         }
-        val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
-        val req = buildRequest("/api/messages/react").post(body).build()
+        val bodyStr = payload.toString()
+        val mediaType = "application/json; charset=utf-8".toMediaType()
         try {
-            executeJson(req)
+            executeJsonWithFailover {
+                buildRequest("/api/messages/react").post(bodyStr.toRequestBody(mediaType)).build()
+            }
         } catch (e: IOException) {
             // Backward compatibility if Mac bridge hasn't been updated yet (HTTP 404)
             if (e.message?.contains("404") == true || e.message?.contains("Unknown API route") == true) {
@@ -231,13 +357,14 @@ class RelayApiClient(private val store: PreferencesStore) {
         caption: String = "",
     ) {
         val mediaType = (mimeType.ifBlank { "application/octet-stream" }).toMediaType()
-        val req = buildRequest("/api/messages/send-attachment")
-            .header("x-chat-guid", enc(chatGuid))
-            .header("x-filename", enc(filename))
-            .header("x-caption", enc(caption))
-            .post(bytes.toRequestBody(mediaType))
-            .build()
-        executeJson(req)
+        executeJsonWithFailover {
+            buildRequest("/api/messages/send-attachment")
+                .header("x-chat-guid", enc(chatGuid))
+                .header("x-filename", enc(filename))
+                .header("x-caption", enc(caption))
+                .post(bytes.toRequestBody(mediaType))
+                .build()
+        }
     }
 
     suspend fun setChatReadState(
@@ -251,10 +378,13 @@ class RelayApiClient(private val store: PreferencesStore) {
                 put("upToTimestamp", upToTimestamp)
             }
         }
-        val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
-        val req = buildRequest("/api/chats/${enc(chatGuid)}/read").post(body).build()
+        val bodyStr = payload.toString()
+        val mediaType = "application/json; charset=utf-8".toMediaType()
+        val path = "/api/chats/${enc(chatGuid)}/read"
         return try {
-            executeJson(req)
+            executeJsonWithFailover {
+                buildRequest(path).post(bodyStr.toRequestBody(mediaType)).build()
+            }
             true
         } catch (e: IOException) {
             // Gracefully tolerate older Mac bridge versions that do not yet expose /read
@@ -267,9 +397,9 @@ class RelayApiClient(private val store: PreferencesStore) {
     }
 
     suspend fun getLatestUpdate(): AppUpdateInfo? {
-        val req = buildRequest("/api/app-update/latest").get().build()
         return try {
-            RelayJsonParser.parseUpdateInfo(executeJson(req))
+            val json = executeJsonWithFailover { buildRequest("/api/app-update/latest").get().build() }
+            RelayJsonParser.parseUpdateInfo(json)
         } catch (e: IOException) {
             if (e.message?.contains("404") == true || e.message?.contains("Unknown API route") == true) {
                 null
@@ -280,23 +410,14 @@ class RelayApiClient(private val store: PreferencesStore) {
     }
 
     suspend fun checkForUpdates(): AppUpdateInfo {
-        val body = "{}".toRequestBody("application/json; charset=utf-8".toMediaType())
-        val req = buildRequest("/api/app-update/check").post(body).build()
+        val mediaType = "application/json; charset=utf-8".toMediaType()
         val updateClient = httpClient.newBuilder()
             .readTimeout(90, TimeUnit.SECONDS)
             .build()
-        return withContext(Dispatchers.IO) {
-            updateClient.newCall(req).execute().use { resp ->
-                val bodyStr = resp.body?.string().orEmpty()
-                val json = runCatching { JSONObject(bodyStr) }.getOrNull()
-                if (!resp.isSuccessful) {
-                    val errMsg = json?.optString("error")?.takeIf { it.isNotBlank() }
-                        ?: "Server error (HTTP ${resp.code})"
-                    throw IOException(errMsg)
-                }
-                RelayJsonParser.parseUpdateInfo(json ?: JSONObject())
-            }
+        val json = executeJsonWithFailover(client = updateClient) {
+            buildRequest("/api/app-update/check").post("{}".toRequestBody(mediaType)).build()
         }
+        return RelayJsonParser.parseUpdateInfo(json)
     }
 
     suspend fun downloadUpdateApk(

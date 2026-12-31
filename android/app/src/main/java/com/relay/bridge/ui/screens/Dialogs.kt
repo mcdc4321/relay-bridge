@@ -10,12 +10,16 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
@@ -35,11 +39,98 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.relay.bridge.BuildConfig
 import com.relay.bridge.ui.RelayUiState
 import com.relay.bridge.ui.theme.LocalRelayColors
+
+@Composable
+fun ChangeBridgeUrlDialog(
+    currentUrl: String,
+    isBusy: Boolean,
+    error: String?,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit,
+) {
+    val colors = LocalRelayColors.current
+    var urlInput by remember(currentUrl) {
+        mutableStateOf(if (currentUrl.startsWith("https://")) currentUrl else "")
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!isBusy) onDismiss() },
+        containerColor = colors.surface,
+        title = { Text("Change Mac Bridge URL", fontWeight = FontWeight.Bold, color = colors.textPrimary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Enter your Mac's Tailscale URL so Relay works anywhere (5G & any Wi-Fi). Your existing pairing token is kept automatically.",
+                    fontSize = 13.sp,
+                    color = colors.textSecondary,
+                    lineHeight = 18.sp,
+                )
+                if (currentUrl.isNotBlank()) {
+                    Text(
+                        text = "Current: $currentUrl",
+                        fontSize = 12.sp,
+                        color = colors.textMuted,
+                    )
+                }
+                OutlinedTextField(
+                    value = urlInput,
+                    onValueChange = { urlInput = it },
+                    label = { Text("Tailscale URL or IP (or Pairing Link)") },
+                    placeholder = { Text("https://macbook-pro.tailXXXX.ts.net") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                )
+                if (!error.isNullOrBlank()) {
+                    Text(
+                        text = error,
+                        color = colors.danger,
+                        fontSize = 12.5.sp,
+                        lineHeight = 17.sp,
+                    )
+                }
+                Text(
+                    text = "Tip: Find your Mac's Tailscale URL by running `tailscale serve status` on your Mac, or open the Tailscale app on your Pixel and copy your Mac's name or 100.x.y.z IP.",
+                    fontSize = 11.5.sp,
+                    color = colors.textMuted,
+                    lineHeight = 16.sp,
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(urlInput) },
+                enabled = !isBusy && urlInput.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.imessageBubble,
+                    contentColor = Color.White,
+                ),
+            ) {
+                if (isBusy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        color = Color.White,
+                        strokeWidth = 2.dp,
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Testing…")
+                } else {
+                    Text("Save & Connect")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !isBusy) { Text("Cancel") }
+        },
+    )
+}
 
 @Composable
 fun NewMessageDialog(
@@ -118,6 +209,7 @@ fun SettingsDialog(
     onLoadDiagnostics: () -> Unit,
     onCheckUpdates: () -> Unit,
     onInstallUpdate: () -> Unit,
+    onOpenChangeBridgeUrl: () -> Unit,
     onToggleBackgroundSync: (Boolean) -> Unit,
     onSendTestNotification: () -> Unit,
     onSelectTheme: (String) -> Unit,
@@ -255,9 +347,16 @@ fun SettingsDialog(
 
                 HorizontalDivider(color = colors.hairline)
 
-                // Bridge Health
+                // Bridge Health & Anywhere Routing
                 Text("Mac Bridge Health", fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp, color = colors.textPrimary)
-                DiagRow("Server", state.serverUrl.ifBlank { "Not configured" })
+                DiagRow("Active URL", state.serverUrl.ifBlank { "Not configured" })
+                DiagRow(
+                    "Reachability",
+                    if (state.isUsingLanOnlyUrl) "Home Wi-Fi only" else "Works anywhere (Remote)"
+                )
+                if (state.backupServerUrls.isNotEmpty()) {
+                    DiagRow("Auto-Failover", "${state.backupServerUrls.size} backup address(es) saved")
+                }
                 DiagRow("Live Socket", if (isLiveConnected) "Connected" else "Reconnecting…")
                 val diag = state.diagnostics
                 if (diag != null) {
@@ -266,6 +365,14 @@ fun SettingsDialog(
                         if (diag.chatDbReadable) "Connected (${diag.totalChats} chats)" else (diag.chatDbError ?: "Unavailable")
                     )
                     DiagRow("Contacts", "${diag.contactsLoaded} loaded (${diag.contactsSource})")
+                }
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        onOpenChangeBridgeUrl()
+                    }
+                ) {
+                    Text("Change / Add Bridge URL", fontSize = 13.sp)
                 }
 
                 Spacer(modifier = Modifier.height(4.dp))

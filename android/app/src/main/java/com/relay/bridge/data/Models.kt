@@ -85,6 +85,15 @@ data class SearchHit(
     val service: String,
 )
 
+data class BridgeEndpoints(
+    val tailscaleHttpsUrl: String?,
+    val tailscaleDirectUrl: String?,
+    val lanUrl: String?,
+    val preferredUrl: String?,
+    val allUrls: List<String>,
+    val tailscaleRunning: Boolean,
+)
+
 data class BridgeDiagnostics(
     val mode: String,
     val bridgeVersion: String,
@@ -99,6 +108,7 @@ data class BridgeDiagnostics(
     val contactsSource: String,
     val connectedClients: Int,
     val uptimeSeconds: Long,
+    val endpoints: BridgeEndpoints? = null,
 )
 
 data class AppUpdateInfo(
@@ -119,7 +129,10 @@ data class AppUpdateInfo(
 )
 
 sealed class RelayWsEvent {
-    data class Connected(val mode: String) : RelayWsEvent()
+    data class Connected(
+        val mode: String,
+        val endpoints: BridgeEndpoints? = null,
+    ) : RelayWsEvent()
     data class NewMessages(
         val messages: List<MessageItem>,
         val affectedChatGuids: List<String>,
@@ -225,6 +238,25 @@ object RelayJsonParser {
         )
     }
 
+    fun parseEndpoints(obj: JSONObject?): BridgeEndpoints? {
+        if (obj == null) return null
+        val urlsArr = obj.optJSONArray("allUrls") ?: JSONArray()
+        val urls = buildList(urlsArr.length()) {
+            for (i in 0 until urlsArr.length()) {
+                val u = urlsArr.optString(i, "").trim()
+                if (u.isNotEmpty() && u != "null") add(u)
+            }
+        }
+        return BridgeEndpoints(
+            tailscaleHttpsUrl = obj.optString("tailscaleHttpsUrl", "").takeIf { it.isNotEmpty() && it != "null" },
+            tailscaleDirectUrl = obj.optString("tailscaleDirectUrl", "").takeIf { it.isNotEmpty() && it != "null" },
+            lanUrl = obj.optString("lanUrl", "").takeIf { it.isNotEmpty() && it != "null" },
+            preferredUrl = obj.optString("preferredUrl", "").takeIf { it.isNotEmpty() && it != "null" },
+            allUrls = urls,
+            tailscaleRunning = obj.optBoolean("tailscaleRunning", false),
+        )
+    }
+
     fun parseDiagnostics(obj: JSONObject): BridgeDiagnostics = BridgeDiagnostics(
         mode = obj.optString("mode", "macos-live"),
         bridgeVersion = obj.optString("bridgeVersion", "1.0.0"),
@@ -239,13 +271,14 @@ object RelayJsonParser {
         contactsSource = obj.optString("contactsSource", ""),
         connectedClients = obj.optInt("connectedClients", 0),
         uptimeSeconds = obj.optLong("uptimeSeconds", 0L),
+        endpoints = parseEndpoints(obj.optJSONObject("endpoints")),
     )
 
     fun parseUpdateInfo(obj: JSONObject): AppUpdateInfo {
         val apkObj = obj.optJSONObject("apk")
         return AppUpdateInfo(
-            bridgeVersion = obj.optString("bridgeVersion", "1.3.0"),
-            latestBridgeVersion = obj.optString("latestBridgeVersion", obj.optString("bridgeVersion", "1.3.0")),
+            bridgeVersion = obj.optString("bridgeVersion", "1.4.0"),
+            latestBridgeVersion = obj.optString("latestBridgeVersion", obj.optString("bridgeVersion", "1.4.0")),
             bridgeUpdateAvailable = obj.optBoolean("bridgeUpdateAvailable", false),
             bridgeUpdating = obj.optBoolean("bridgeUpdating", false),
             autoUpdateEnabled = obj.optBoolean("autoUpdateEnabled", true),
@@ -264,7 +297,10 @@ object RelayJsonParser {
     fun parseWsEvent(raw: String): RelayWsEvent? {
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
         return when (obj.optString("type")) {
-            "connected" -> RelayWsEvent.Connected(obj.optString("mode", "macos-live"))
+            "connected" -> RelayWsEvent.Connected(
+                mode = obj.optString("mode", "macos-live"),
+                endpoints = parseEndpoints(obj.optJSONObject("endpoints")),
+            )
             "new_messages" -> {
                 val mArr = obj.optJSONArray("messages") ?: JSONArray()
                 val msgs = buildList(mArr.length()) {

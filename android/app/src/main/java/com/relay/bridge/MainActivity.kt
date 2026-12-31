@@ -31,6 +31,7 @@ import com.relay.bridge.data.RelayEventBus
 import com.relay.bridge.service.NotificationHelper
 import com.relay.bridge.service.RelaySyncService
 import com.relay.bridge.ui.RelayViewModel
+import com.relay.bridge.ui.screens.ChangeBridgeUrlDialog
 import com.relay.bridge.ui.screens.ChatScreen
 import com.relay.bridge.ui.screens.InboxScreen
 import com.relay.bridge.ui.screens.NewMessageDialog
@@ -60,6 +61,7 @@ class MainActivity : ComponentActivity() {
             val snackbarHostState = remember { SnackbarHostState() }
             var showNewMessage by remember { mutableStateOf(false) }
             var showSettings by remember { mutableStateOf(false) }
+            var showChangeBridgeUrl by remember { mutableStateOf(false) }
 
             LaunchedEffect(state.toastMessage) {
                 val msg = state.toastMessage
@@ -104,6 +106,10 @@ class MainActivity : ComponentActivity() {
                                 onSearchChange = { viewModel.setSearchQuery(it) },
                                 onRefresh = { viewModel.refreshChats() },
                                 onInstallUpdate = { viewModel.downloadAndInstallUpdate() },
+                                onOpenChangeBridgeUrl = {
+                                    viewModel.clearUpdateServerUrlError()
+                                    showChangeBridgeUrl = true
+                                },
                                 onOpenNewMessage = { showNewMessage = true },
                                 onOpenSettings = { showSettings = true },
                             )
@@ -139,10 +145,31 @@ class MainActivity : ComponentActivity() {
                         onLoadDiagnostics = { viewModel.loadDiagnostics() },
                         onCheckUpdates = { viewModel.checkForUpdatesNow() },
                         onInstallUpdate = { viewModel.downloadAndInstallUpdate() },
+                        onOpenChangeBridgeUrl = {
+                            viewModel.clearUpdateServerUrlError()
+                            showChangeBridgeUrl = true
+                        },
                         onToggleBackgroundSync = { viewModel.setBackgroundSyncEnabled(it) },
                         onSendTestNotification = { viewModel.sendTestNotification() },
                         onSelectTheme = { viewModel.setThemeMode(it) },
                         onSignOut = { viewModel.signOut() },
+                    )
+                }
+
+                if (showChangeBridgeUrl) {
+                    ChangeBridgeUrlDialog(
+                        currentUrl = state.serverUrl,
+                        isBusy = state.isUpdatingServerUrl,
+                        error = state.updateServerUrlError,
+                        onDismiss = {
+                            viewModel.clearUpdateServerUrlError()
+                            showChangeBridgeUrl = false
+                        },
+                        onSave = { rawUrl ->
+                            viewModel.updateServerUrl(rawUrl) {
+                                showChangeBridgeUrl = false
+                            }
+                        },
                     )
                 }
             }

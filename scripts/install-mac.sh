@@ -73,8 +73,31 @@ launchctl bootout "gui/${UID_NUM}/com.relay.bridge" 2>/dev/null || true
 launchctl bootstrap "gui/${UID_NUM}" "$PLIST_PATH"
 launchctl kickstart -k "gui/${UID_NUM}/com.relay.bridge"
 
+TS_BIN=""
+for candidate in \
+  "$(command -v tailscale 2>/dev/null || true)" \
+  "/opt/homebrew/bin/tailscale" \
+  "/usr/local/bin/tailscale" \
+  "/Applications/Tailscale.app/Contents/MacOS/Tailscale"; do
+  if [[ -n "$candidate" && -x "$candidate" ]]; then
+    TS_BIN="$candidate"
+    break
+  fi
+done
+
+TS_HTTPS_URL=""
+if [[ -n "$TS_BIN" ]]; then
+  echo "==> Configuring Tailscale Serve for anywhere access (Wi-Fi & 5G)..."
+  if "$TS_BIN" serve --bg "${PORT}" >/dev/null 2>&1; then
+    TS_HTTPS_URL="$("$TS_BIN" serve status 2>/dev/null | grep -Eo 'https://[^[:space:]]+\.ts\.net' | head -n 1 || true)"
+  fi
+fi
+
 echo ""
 echo "Relay Bridge LaunchAgent installed and started!"
+if [[ -n "$TS_HTTPS_URL" ]]; then
+  echo "  Anywhere URL: ${TS_HTTPS_URL}  (use this on your Pixel so it works on 5G & any Wi-Fi!)"
+fi
 echo "  Logs:   tail -f ${LOG_DIR}/relay-bridge.log"
 echo "  Errors: tail -f ${LOG_DIR}/relay-bridge.error.log"
 echo ""
@@ -86,7 +109,9 @@ echo "  2. System Settings -> Privacy & Security -> Automation:"
 echo "     Allow node / Terminal to control Messages when prompted on your first reply."
 echo "  3. On your iPhone -> Settings -> Apps -> Messages -> Text Message Forwarding:"
 echo "     Enable your Mac so SMS/RCS messages also forward."
-echo "  4. For remote HTTPS + Pixel push notifications anywhere (recommended):"
-echo "     tailscale serve --bg ${PORT}"
+if [[ -z "$TS_HTTPS_URL" ]]; then
+  echo "  4. For anywhere access over 5G & any Wi-Fi, sign into Tailscale on Mac + Pixel, then run:"
+  echo "     tailscale serve --bg ${PORT}"
+fi
 echo ""
 echo "Your pairing token and QR code are printed in: ${LOG_DIR}/relay-bridge.log"

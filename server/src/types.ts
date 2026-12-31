@@ -93,6 +93,15 @@ export interface BridgeConfig {
   updateRepo: string;
 }
 
+export interface BridgeEndpoints {
+  tailscaleHttpsUrl: string | null;
+  tailscaleDirectUrl: string | null;
+  lanUrl: string | null;
+  preferredUrl: string;
+  allUrls: string[];
+  tailscaleRunning: boolean;
+}
+
 export interface BridgeDiagnostics {
   mode: 'macos-live' | 'demo';
   bridgeVersion: string;
@@ -109,10 +118,17 @@ export interface BridgeDiagnostics {
   pushSubscribers: number;
   connectedClients: number;
   uptimeSeconds: number;
+  endpoints?: BridgeEndpoints;
 }
 
 export type ServerEvent =
-  | { type: 'connected'; mode: 'macos-live' | 'demo'; serverTime: number; bridgeVersion?: string }
+  | {
+      type: 'connected';
+      mode: 'macos-live' | 'demo';
+      serverTime: number;
+      bridgeVersion?: string;
+      endpoints?: BridgeEndpoints;
+    }
   | { type: 'new_messages'; messages: MessageItem[]; affectedChatGuids: string[] }
   | { type: 'chat_updated'; chatGuids: string[] }
   | {

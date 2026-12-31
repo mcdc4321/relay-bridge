@@ -17,6 +17,9 @@ object RelayEventBus {
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
+    private val _activeServerUrl = MutableStateFlow("")
+    val activeServerUrl: StateFlow<String> = _activeServerUrl.asStateFlow()
+
     @Volatile
     var foregroundChatGuid: String? = null
 
@@ -30,5 +33,9 @@ object RelayEventBus {
     fun setConnectionState(connected: Boolean, error: String? = null) {
         _isLiveConnected.value = connected
         _lastError.value = error
+    }
+
+    fun setActiveServerUrl(url: String) {
+        _activeServerUrl.value = url
     }
 }

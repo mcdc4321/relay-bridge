@@ -1,6 +1,6 @@
 {
   "name": "relay-bridge",
-  "version": "1.3.2",
+  "version": "1.4.0",
   "description": "Private Mac-to-Pixel two-way iMessage, SMS, and RCS messaging bridge with an installable Pixel PWA.",
   "type": "module",
   "engines": {
