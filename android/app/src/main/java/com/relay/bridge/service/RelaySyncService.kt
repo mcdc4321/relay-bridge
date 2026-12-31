@@ -32,6 +32,8 @@ class RelaySyncService : Service() {
     private var retryDelayMs = 2_000L
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
+    private var isConnecting = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -52,7 +54,10 @@ class RelaySyncService : Service() {
             return START_NOT_STICKY
         }
 
-        connectNow()
+        // Keep existing healthy WebSocket alive instead of reconnecting on every Activity.onResume
+        if (activeWebSocket == null && !isConnecting) {
+            connectNow()
+        }
         return START_STICKY
     }
 
@@ -61,6 +66,7 @@ class RelaySyncService : Service() {
         reconnectJob?.cancel()
         activeWebSocket?.close(1000, "Service stopped")
         activeWebSocket = null
+        isConnecting = false
         RelayEventBus.setConnectionState(false)
         serviceScope.cancel()
         super.onDestroy()
@@ -68,14 +74,16 @@ class RelaySyncService : Service() {
 
     private fun startAsForeground(connected: Boolean) {
         val notification = NotificationHelper.buildSyncStatusNotification(this, connected)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NotificationHelper.SYNC_NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
-            )
-        } else {
-            startForeground(NotificationHelper.SYNC_NOTIFICATION_ID, notification)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NotificationHelper.SYNC_NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+                )
+            } else {
+                startForeground(NotificationHelper.SYNC_NOTIFICATION_ID, notification)
+            }
         }
     }
 
@@ -96,12 +104,16 @@ class RelaySyncService : Service() {
 
         val app = RelayApp.instance
         if (!app.preferences.isPaired) {
+            isConnecting = false
             stopSelf()
             return
         }
 
+        isConnecting = true
+
         activeWebSocket = app.apiClient.openWebSocket(object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                isConnecting = false
                 retryDelayMs = 2_000L
                 RelayEventBus.setConnectionState(true, null)
                 updateStatusNotification(true)
@@ -146,6 +158,8 @@ class RelaySyncService : Service() {
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (activeWebSocket === webSocket) {
+                    activeWebSocket = null
+                    isConnecting = false
                     RelayEventBus.setConnectionState(false, reason.ifBlank { null })
                     updateStatusNotification(false)
                     scheduleReconnect()
@@ -154,12 +168,17 @@ class RelaySyncService : Service() {
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (activeWebSocket === webSocket) {
+                    activeWebSocket = null
+                    isConnecting = false
                     RelayEventBus.setConnectionState(false, t.message)
                     updateStatusNotification(false)
                     scheduleReconnect()
                 }
             }
         })
+        if (activeWebSocket == null) {
+            isConnecting = false
+        }
     }
 
     private fun scheduleReconnect() {

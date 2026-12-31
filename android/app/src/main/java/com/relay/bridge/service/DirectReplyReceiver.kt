@@ -30,9 +30,7 @@ class DirectReplyReceiver : BroadcastReceiver() {
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
                         RelayApp.instance.apiClient.sendText(chatGuid = chatGuid, text = replyText)
-                        if (notifId != -1) {
-                            NotificationManagerCompat.from(context).cancel(notifId)
-                        }
+                        NotificationHelper.cancelChatNotification(context, chatGuid)
                     } catch (_: Exception) {
                         // Keep notification intact if send failed so user can retry in app
                     } finally {
@@ -46,9 +44,7 @@ class DirectReplyReceiver : BroadcastReceiver() {
                     NotificationHelper.EXTRA_MESSAGE_DATE,
                     System.currentTimeMillis()
                 )
-                if (notifId != -1) {
-                    runCatching { NotificationManagerCompat.from(context).cancel(notifId) }
-                }
+                NotificationHelper.cancelChatNotification(context, chatGuid)
                 val pendingResult = goAsync()
                 CoroutineScope(Dispatchers.IO).launch {
                     try {

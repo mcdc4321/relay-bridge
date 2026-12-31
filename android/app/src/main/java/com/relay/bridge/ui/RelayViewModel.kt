@@ -19,6 +19,7 @@ import com.relay.bridge.data.SearchHit
 import com.relay.bridge.service.ApkInstaller
 import com.relay.bridge.service.NotificationHelper
 import com.relay.bridge.service.RelaySyncService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -86,6 +87,8 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     val isLiveConnected: StateFlow<Boolean> = RelayEventBus.isLiveConnected
 
     private var searchJob: Job? = null
+    private var refreshChatsJob: Job? = null
+    private var activeMessagesJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -259,6 +262,8 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val hits = api.searchMessages(trimmed)
                 _uiState.update { it.copy(searchResults = hits, isSearching = false) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _uiState.update { it.copy(isSearching = false, toastMessage = e.message) }
             }
@@ -269,7 +274,9 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         if (!prefs.isPaired) return
         if (!silent) _uiState.update { it.copy(isLoadingChats = true) }
         val scope = if (_uiState.value.activeFilter == "filtered") "filtered" else "inbox"
-        viewModelScope.launch {
+        refreshChatsJob?.cancel()
+        refreshChatsJob = viewModelScope.launch {
+            if (silent) delay(120)
             try {
                 val chats = api.getChats(limit = 80, scope = scope)
                 _uiState.update {
@@ -280,6 +287,8 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                         readMarkers = prefs.getReadMarkers(),
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
@@ -443,7 +452,8 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val guid = _uiState.value.activeChatGuid ?: return
         if (!silent) _uiState.update { it.copy(isLoadingMessages = true) }
-        viewModelScope.launch {
+        activeMessagesJob?.cancel()
+        activeMessagesJob = viewModelScope.launch {
             try {
                 val page = api.getMessages(guid, limit = 70)
                 val latestTs = page.messages.lastOrNull()?.date
@@ -482,6 +492,8 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _uiState.update { it.copy(isLoadingMessages = false, toastMessage = e.message) }
             }
@@ -671,7 +683,9 @@ class RelayViewModel(application: Application) : AndroidViewModel(application) {
         val info = _uiState.value.updateInfo ?: return
         if (_uiState.value.isDownloadingUpdate) return
 
-        val apkFile = File(File(context.cacheDir, "updates"), "Relay-${info.apkVersionName}.apk")
+        val updatesDir = File(context.cacheDir, "updates")
+        updatesDir.listFiles()?.forEach { old -> if (old.isFile) old.delete() }
+        val apkFile = File(updatesDir, "Relay-${info.apkVersionName}.apk")
         _uiState.update {
             it.copy(
                 isDownloadingUpdate = true,

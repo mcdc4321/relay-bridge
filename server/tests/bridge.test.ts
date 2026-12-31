@@ -120,6 +120,14 @@ test('End-to-end HTTP API, auth cookie, Range attachments, WebSockets, and two-w
     const unauthRes = await fetch(`${baseUrl}/api/chats`);
     assert.equal(unauthRes.status, 401);
 
+    // 1a. Malformed JSON must return HTTP 400 (not 500)
+    const badJsonRes = await fetch(`${baseUrl}/api/auth/pair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{not-valid-json',
+    });
+    assert.equal(badJsonRes.status, 400);
+
     // 1b. Demo quick-enter endpoint works in demo mode
     const demoLoginRes = await fetch(`${baseUrl}/api/auth/demo-login`, {
       method: 'POST',

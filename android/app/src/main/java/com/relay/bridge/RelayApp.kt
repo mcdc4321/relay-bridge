@@ -8,6 +8,7 @@ import coil.ImageLoader
 import com.relay.bridge.data.PreferencesStore
 import com.relay.bridge.data.RelayApiClient
 import com.relay.bridge.service.NotificationHelper
+import java.io.File
 
 class RelayApp : Application() {
     lateinit var preferences: PreferencesStore
@@ -24,6 +25,20 @@ class RelayApp : Application() {
         apiClient = RelayApiClient(preferences)
         imageLoader = apiClient.createImageLoader(this)
         createNotificationChannels()
+        pruneStaleUpdateApks()
+    }
+
+    private fun pruneStaleUpdateApks() {
+        runCatching {
+            val dir = File(cacheDir, "updates")
+            if (!dir.exists()) return
+            val cutoff = System.currentTimeMillis() - 60 * 60 * 1000L
+            dir.listFiles()?.forEach { file ->
+                if (file.isFile && file.lastModified() < cutoff) {
+                    file.delete()
+                }
+            }
+        }
     }
 
     private fun createNotificationChannels() {

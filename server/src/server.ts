@@ -108,10 +108,46 @@ async function readBodyBuffer(req: IncomingMessage, maxBytes: number): Promise<B
   return Buffer.concat(chunks);
 }
 
+class HttpError extends Error {
+  constructor(
+    public readonly statusCode: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
 async function readJsonBody<T>(req: IncomingMessage, maxBytes = 1024 * 1024): Promise<T> {
   const buf = await readBodyBuffer(req, maxBytes);
   if (buf.length === 0) return {} as T;
-  return JSON.parse(buf.toString('utf8')) as T;
+  try {
+    return JSON.parse(buf.toString('utf8')) as T;
+  } catch {
+    throw new HttpError(400, 'Malformed JSON request body');
+  }
+}
+
+function pipeFileStream(
+  res: ServerResponse,
+  filePath: string,
+  opts?: { start?: number; end?: number }
+): void {
+  const stream = fs.createReadStream(filePath, opts);
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      sendJson(res, 404, { error: 'File no longer available' });
+    } else if (!res.writableEnded) {
+      res.destroy();
+    }
+  });
+  res.on('close', () => {
+    if (!stream.destroyed) stream.destroy();
+  });
+  stream.pipe(res);
+}
+
+interface AliveWebSocket extends WebSocket {
+  isAlive?: boolean;
 }
 
 export class RelayBridgeServer {
@@ -124,9 +160,15 @@ export class RelayBridgeServer {
   constructor(private readonly opts: BridgeServerOptions) {
     this.httpServer = http.createServer((req, res) => {
       void this.handleRequest(req, res).catch((err) => {
+        const status =
+          err instanceof HttpError
+            ? err.statusCode
+            : err instanceof URIError
+              ? 400
+              : 500;
         const message = err instanceof Error ? err.message : 'Internal server error';
         if (!res.headersSent) {
-          sendJson(res, 500, { error: message });
+          sendJson(res, status, { error: message });
         }
       });
     });
@@ -154,7 +196,16 @@ export class RelayBridgeServer {
       });
     });
 
-    this.wss.on('connection', (ws) => {
+    this.wss.on('connection', (rawWs) => {
+      const ws = rawWs as AliveWebSocket;
+      ws.isAlive = true;
+      ws.on('pong', () => {
+        ws.isAlive = true;
+      });
+      ws.on('error', () => {
+        // Prevent uncaught socket error crash; close event cleans up
+      });
+
       const hello: ServerEvent = {
         type: 'connected',
         mode: this.opts.mode,
@@ -164,6 +215,7 @@ export class RelayBridgeServer {
       ws.send(JSON.stringify(hello));
 
       ws.on('message', (raw) => {
+        ws.isAlive = true;
         try {
           const parsed = JSON.parse(String(raw)) as { type?: string };
           if (parsed.type === 'ping') {
@@ -176,7 +228,13 @@ export class RelayBridgeServer {
     });
 
     this.heartbeatTimer = setInterval(() => {
-      for (const client of this.wss.clients) {
+      for (const rawClient of this.wss.clients) {
+        const client = rawClient as AliveWebSocket;
+        if (client.isAlive === false) {
+          client.terminate();
+          continue;
+        }
+        client.isAlive = false;
         if (client.readyState === WebSocket.OPEN) {
           client.ping();
         }
@@ -246,6 +304,12 @@ export class RelayBridgeServer {
 
   private checkAuthRateLimit(ip: string): boolean {
     const now = Date.now();
+    // Periodically evict expired records so the map cannot grow unboundedly
+    if (this.authAttempts.size > 64) {
+      for (const [key, entry] of this.authAttempts.entries()) {
+        if (entry.resetAt < now) this.authAttempts.delete(key);
+      }
+    }
     const record = this.authAttempts.get(ip);
     if (!record || record.resetAt < now) {
       this.authAttempts.set(ip, { count: 1, resetAt: now + 5 * 60_000 });
@@ -716,7 +780,7 @@ export class RelayBridgeServer {
         'Content-Disposition': `attachment; filename="${apk.filename.replace(/["\r\n]/g, '_')}"`,
         'X-Relay-Sha256': apk.sha256,
       });
-      fs.createReadStream(apk.filePath).pipe(res);
+      pipeFileStream(res, apk.filePath);
       return;
     }
 
@@ -792,7 +856,7 @@ export class RelayBridgeServer {
             'Content-Range': `bytes ${start}-${end}/${total}`,
             'Content-Length': end - start + 1,
           });
-          fs.createReadStream(filePath, { start, end }).pipe(res);
+          pipeFileStream(res, filePath, { start, end });
           return;
         }
       }
@@ -802,7 +866,7 @@ export class RelayBridgeServer {
       ...baseHeaders,
       'Content-Length': total,
     });
-    fs.createReadStream(filePath).pipe(res);
+    pipeFileStream(res, filePath);
   }
 
   private async serveStatic(res: ServerResponse, pathname: string): Promise<void> {

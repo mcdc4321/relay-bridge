@@ -167,9 +167,18 @@ fun ChatScreen(
     }
 
     val listState = rememberLazyListState()
-    LaunchedEffect(combinedMessages.size, state.activeChatGuid) {
+    val newestMessageGuid = combinedMessages.lastOrNull()?.guid
+    var lastScrolledChatGuid by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(state.activeChatGuid, newestMessageGuid) {
         if (combinedMessages.isNotEmpty()) {
-            listState.animateScrollToItem(combinedMessages.lastIndex)
+            val targetIdx = combinedMessages.lastIndex
+            if (lastScrolledChatGuid != state.activeChatGuid) {
+                lastScrolledChatGuid = state.activeChatGuid
+                listState.scrollToItem(targetIdx)
+            } else {
+                listState.animateScrollToItem(targetIdx)
+            }
         }
     }
 

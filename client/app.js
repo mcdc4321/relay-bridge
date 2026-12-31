@@ -1365,10 +1365,28 @@ function bindEvents() {
     const url = els.btnCopyPair.dataset.pairUrl;
     if (!url) return;
     try {
-      await navigator.clipboard.writeText(url);
-      showToast('Pairing link copied');
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(url);
+        showToast('Pairing link copied');
+        return;
+      }
+      throw new Error('fallback');
     } catch {
-      showToast('Copy failed — select link manually');
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = url;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        showToast(ok ? 'Pairing link copied' : 'Copy failed — select link manually');
+      } catch {
+        showToast('Copy failed — select link manually');
+      }
     }
   });
 

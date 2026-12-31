@@ -2,6 +2,8 @@ package com.relay.bridge.data
 
 import android.content.Context
 import coil.ImageLoader
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -63,6 +65,17 @@ class RelayApiClient(private val store: PreferencesStore) {
             .build()
         return ImageLoader.Builder(context)
             .okHttpClient(authClient)
+            .memoryCache {
+                MemoryCache.Builder(context)
+                    .maxSizePercent(0.25)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(File(context.cacheDir, "image_cache"))
+                    .maxSizeBytes(60L * 1024L * 1024L)
+                    .build()
+            }
             .crossfade(true)
             .build()
     }

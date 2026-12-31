@@ -15,8 +15,18 @@ import androidx.core.content.ContextCompat
 import com.relay.bridge.MainActivity
 import com.relay.bridge.R
 import com.relay.bridge.data.MessageItem
+import java.util.concurrent.ConcurrentHashMap
 
 object NotificationHelper {
+    private data class StackedMessage(
+        val senderName: String,
+        val text: String,
+        val timestamp: Long,
+    )
+
+    private const val MAX_STACKED_MESSAGES = 8
+    private val stackedByChat = ConcurrentHashMap<String, MutableList<StackedMessage>>()
+
     const val CHANNEL_SYNC_STATUS = "relay_sync_status"
     const val CHANNEL_MESSAGES = "relay_incoming_messages"
     const val SYNC_NOTIFICATION_ID = 1001
@@ -133,7 +143,6 @@ object NotificationHelper {
             .build()
 
         val senderLabel = message.senderName.ifBlank { conversationTitle.ifBlank { "iPhone Message" } }
-        val senderPerson = Person.Builder().setName(senderLabel).build()
         val mePerson = Person.Builder().setName("Me").build()
 
         val bodyText = message.text.ifBlank {
@@ -145,11 +154,24 @@ object NotificationHelper {
             }
         }
 
+        val ts = message.date.takeIf { it > 0 } ?: System.currentTimeMillis()
+        val history = stackedByChat.compute(message.chatGuid) { _, existing ->
+            val list = existing ?: mutableListOf()
+            list.add(StackedMessage(senderName = senderLabel, text = bodyText, timestamp = ts))
+            while (list.size > MAX_STACKED_MESSAGES) {
+                list.removeAt(0)
+            }
+            list
+        } ?: listOf(StackedMessage(senderLabel, bodyText, ts))
+
         val style = NotificationCompat.MessagingStyle(mePerson)
             .setConversationTitle(
                 conversationTitle.takeIf { it.isNotBlank() && it != senderLabel }
             )
-            .addMessage(bodyText, message.date.takeIf { it > 0 } ?: System.currentTimeMillis(), senderPerson)
+        for (item in history.toList()) {
+            val person = Person.Builder().setName(item.senderName).build()
+            style.addMessage(item.text, item.timestamp, person)
+        }
 
         val notification = NotificationCompat.Builder(context, CHANNEL_MESSAGES)
             .setSmallIcon(R.drawable.ic_notification)
@@ -191,6 +213,7 @@ object NotificationHelper {
     }
 
     fun cancelChatNotification(context: Context, chatGuid: String) {
+        stackedByChat.remove(chatGuid)
         runCatching {
             NotificationManagerCompat.from(context).cancel(notificationIdForChat(chatGuid))
         }

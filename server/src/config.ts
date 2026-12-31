@@ -81,15 +81,17 @@ export class ConfigStore {
   }
 
   private writeConfig(cfg: BridgeConfig): void {
-    fs.writeFileSync(this.configPath, JSON.stringify(cfg, null, 2), {
+    const tmpPath = `${this.configPath}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmpPath, JSON.stringify(cfg, null, 2), {
       encoding: 'utf8',
       mode: 0o600,
     });
     try {
-      fs.chmodSync(this.configPath, 0o600);
+      fs.chmodSync(tmpPath, 0o600);
     } catch {
       // Ignore chmod error on non-POSIX filesystems
     }
+    fs.renameSync(tmpPath, this.configPath);
   }
 
   public get(): BridgeConfig {

@@ -165,6 +165,7 @@ export function sanitizeUploadFilename(originalName: string): string {
 export class MacOSMessageSender implements MessageSender {
   private readonly uploadDir: string;
   private shortcutsCache: { names: Set<string>; fetchedAt: number } | null = null;
+  private readSyncQueue: Promise<unknown> = Promise.resolve();
 
   constructor(uploadDir?: string) {
     // ~/Pictures/RelayUploads is inside Messages.app's sandbox-accessible Pictures domain
@@ -299,6 +300,17 @@ export class MacOSMessageSender implements MessageSender {
       };
     }
 
+    const next = this.readSyncQueue.then(
+      () => this.executeMacReadStateSync(req),
+      () => this.executeMacReadStateSync(req)
+    );
+    this.readSyncQueue = next.catch(() => undefined);
+    return next;
+  }
+
+  private async executeMacReadStateSync(
+    req: SetChatReadStateRequest
+  ): Promise<SetChatReadStateResult> {
     // 1. Optional macOS Shortcut hook (SIP-safe, zero Accessibility needed if user created it)
     const shortcutName = req.read ? 'Relay Mark Read' : 'Relay Mark Unread';
     try {

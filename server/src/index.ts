@@ -201,6 +201,19 @@ async function main(): Promise<void> {
   watcher.start();
   updater.start();
 
+  // Periodically refresh macOS Contacts so newly added iPhone contacts resolve automatically
+  let contactsRefreshTimer: NodeJS.Timeout | null = null;
+  if (mode === 'macos-live') {
+    contactsRefreshTimer = setInterval(() => {
+      try {
+        contacts.loadFromMacOS();
+      } catch {
+        // Ignore transient AddressBook lock
+      }
+    }, 10 * 60 * 1000);
+    contactsRefreshTimer.unref?.();
+  }
+
   const token = configStore.get().authToken;
   const lanIp = getLanIp();
   const localUrl = `http://localhost:${bound.port}`;
@@ -240,6 +253,10 @@ async function main(): Promise<void> {
   console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
 
   const shutdown = async () => {
+    if (contactsRefreshTimer) {
+      clearInterval(contactsRefreshTimer);
+      contactsRefreshTimer = null;
+    }
     updater.stop();
     watcher.stop();
     await server.close();

@@ -471,6 +471,18 @@ export class AutoUpdater {
         throw new Error('Downloaded Mac bridge bundle failed SHA-256 verification');
       }
 
+      // Defense-in-depth: validate tar entries contain no absolute paths or '..' traversal
+      const { stdout: tarListing } = await execFileAsync('tar', ['-tzf', tarballPath], {
+        timeout: 20_000,
+      });
+      for (const entry of String(tarListing ?? '').split(/\r?\n/)) {
+        const clean = entry.trim();
+        if (!clean) continue;
+        if (clean.startsWith('/') || clean.split('/').includes('..')) {
+          throw new Error(`Unsafe path in update archive: ${clean}`);
+        }
+      }
+
       fs.rmSync(stagingDir, { recursive: true, force: true });
       fs.mkdirSync(stagingDir, { recursive: true });
       await execFileAsync('tar', ['-xzf', tarballPath, '-C', stagingDir], { timeout: 60_000 });

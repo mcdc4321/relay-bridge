@@ -8,9 +8,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Date
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 import kotlin.math.abs
 
@@ -146,10 +148,17 @@ fun avatarColorFor(name: String): Color {
     return AvatarPalette[abs((h % AvatarPalette.size).toInt())]
 }
 
+private val NonWordRegex = Regex("[^\\p{L}\\p{N}\\s]")
+private val WhitespaceRegex = Regex("\\s+")
+private val TimeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault())
+private val WeekdayFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE", Locale.getDefault())
+private val MonthDayFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d", Locale.getDefault())
+private val DividerDateFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d", Locale.getDefault())
+
 fun initialsFor(name: String): String {
-    val cleaned = name.replace(Regex("[^\\p{L}\\p{N}\\s]"), "").trim()
+    val cleaned = NonWordRegex.replace(name, "").trim()
     if (cleaned.isEmpty()) return "#"
-    val parts = cleaned.split(Regex("\\s+"))
+    val parts = cleaned.split(WhitespaceRegex)
     return if (parts.size == 1) {
         parts[0].take(2).uppercase(Locale.getDefault())
     } else {
@@ -159,39 +168,32 @@ fun initialsFor(name: String): String {
 
 fun formatShortTime(ts: Long): String {
     if (ts <= 0L) return ""
-    val target = Calendar.getInstance().apply { timeInMillis = ts }
-    val now = Calendar.getInstance()
-    val sameDay = target.get(Calendar.YEAR) == now.get(Calendar.YEAR) &&
-        target.get(Calendar.DAY_OF_YEAR) == now.get(Calendar.DAY_OF_YEAR)
-    if (sameDay) {
-        return SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(ts))
+    val zone = ZoneId.systemDefault()
+    val zoned = Instant.ofEpochMilli(ts).atZone(zone)
+    val today = LocalDate.now(zone)
+    val msgDate = zoned.toLocalDate()
+    if (msgDate == today) {
+        return TimeFormatter.format(zoned)
     }
-    val yesterday = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
-    val isYesterday = target.get(Calendar.YEAR) == yesterday.get(Calendar.YEAR) &&
-        target.get(Calendar.DAY_OF_YEAR) == yesterday.get(Calendar.DAY_OF_YEAR)
-    if (isYesterday) return "Yesterday"
-    val diffDays = (now.timeInMillis - ts) / (24 * 60 * 60 * 1000L)
+    if (msgDate == today.minusDays(1)) {
+        return "Yesterday"
+    }
+    val diffDays = ChronoUnit.DAYS.between(msgDate, today)
     return if (diffDays in 0..6) {
-        SimpleDateFormat("EEE", Locale.getDefault()).format(Date(ts))
+        WeekdayFormatter.format(zoned)
     } else {
-        SimpleDateFormat("MMM d", Locale.getDefault()).format(Date(ts))
+        MonthDayFormatter.format(zoned)
     }
 }
 
 fun formatDividerTime(ts: Long): String {
     if (ts <= 0L) return ""
-    val timeStr = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(ts))
-    val target = Calendar.getInstance().apply { timeInMillis = ts }
-    val now = Calendar.getInstance()
-    val sameDay = target.get(Calendar.YEAR) == now.get(Calendar.YEAR) &&
-        target.get(Calendar.DAY_OF_YEAR) == now.get(Calendar.DAY_OF_YEAR)
-    if (sameDay) return "Today · $timeStr"
-
-    val yesterday = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
-    val isYesterday = target.get(Calendar.YEAR) == yesterday.get(Calendar.YEAR) &&
-        target.get(Calendar.DAY_OF_YEAR) == yesterday.get(Calendar.DAY_OF_YEAR)
-    if (isYesterday) return "Yesterday · $timeStr"
-
-    val datePart = SimpleDateFormat("EEE, MMM d", Locale.getDefault()).format(Date(ts))
-    return "$datePart · $timeStr"
+    val zone = ZoneId.systemDefault()
+    val zoned = Instant.ofEpochMilli(ts).atZone(zone)
+    val today = LocalDate.now(zone)
+    val msgDate = zoned.toLocalDate()
+    val timeStr = TimeFormatter.format(zoned)
+    if (msgDate == today) return "Today · $timeStr"
+    if (msgDate == today.minusDays(1)) return "Yesterday · $timeStr"
+    return "${DividerDateFormatter.format(zoned)} · $timeStr"
 }
