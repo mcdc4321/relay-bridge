@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.DS_Store
+*.log
+.env
+*.jks
+*.keystore
+Relay.apk
+android/keystore/
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
